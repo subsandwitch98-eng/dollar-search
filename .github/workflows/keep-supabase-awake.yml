@@ -1,0 +1,46 @@
+# Supabase pauses free projects after about a week with no activity, which takes the site's accounts and data offline.
+# This pings the database twice a week so the project always counts as active.
+# The URL and publishable key are read from config.js (they're public by design), so there's nothing to set up.
+name: Keep Supabase awake
+
+on:
+  schedule:
+    - cron: "23 9 * * 1,4"   # Mondays and Thursdays, 09:23 UTC
+  workflow_dispatch:          # lets you run it by hand from the Actions tab
+
+permissions:
+  contents: read
+  actions: write              # so the job can keep itself switched on (see the last step)
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: config.js
+          sparse-checkout-cone-mode: false
+
+      - name: Ping the dollar-search database
+        run: |
+          URL=$(grep -oE "supabaseUrl: *['\"][^'\"]+['\"]" config.js | sed -E "s/.*['\"]([^'\"]+)['\"]/\1/")
+          KEY=$(grep -oE "supabaseKey: *['\"][^'\"]+['\"]" config.js | sed -E "s/.*['\"]([^'\"]+)['\"]/\1/")
+          if [ -z "$URL" ] || [ -z "$KEY" ]; then echo "Couldn't read the Supabase settings from config.js"; exit 1; fi
+          for attempt in 1 2 3; do
+            code=$(curl -s -o /tmp/body -w '%{http_code}' -H "apikey: $KEY" "$URL/rest/v1/profiles?select=id&limit=1")
+            echo "Attempt $attempt: HTTP $code"
+            if [ "$code" = "200" ]; then echo "Supabase is awake."; exit 0; fi
+            sleep 20
+          done
+          echo "Supabase didn't answer. If the project shows as paused at supabase.com/dashboard, click Resume project."
+          cat /tmp/body || true
+          exit 1
+
+      # GitHub switches off scheduled jobs in public repos after 60 days without repo activity.
+      # Re-enabling the workflow on every run keeps it from being switched off.
+      - name: Keep this job switched on
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keep-supabase-awake.yml/enable" || echo "Couldn't re-enable (not fatal)."

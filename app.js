@@ -6103,6 +6103,7 @@
     box.textContent = '';
     more.hidden = true;
     var voices = canSpeak ? window.speechSynthesis.getVoices() : [];
+    showVoiceNow();
     $('voice-note').textContent = !canSpeak ? 'This browser can’t read aloud. Try Chrome, Edge or Safari.'
       : voices.length ? 'Pick a voice to hear it. The voices come from your device, so another phone or computer may have different ones.'
       : 'This device doesn’t offer different voices, so Read aloud uses its normal one.';
@@ -6130,6 +6131,7 @@
       // Also runs when the voice that's already picked is clicked, to hear it again.
       input.addEventListener('click', function () {
         try { if (id) localStorage.setItem(voiceKey(), id); else localStorage.removeItem(voiceKey()); } catch (e) {}
+        showVoiceNow();
         playSample(id ? name : '');
       });
       label.appendChild(input);
@@ -6152,13 +6154,26 @@
     }
     box.scrollTop = top;
   }
+  // The subheading says which voice is in use, and opens or closes the list.
+  function showVoiceNow() {
+    var v = canSpeak && chosenVoice();
+    $('voice-now').textContent = v ? voiceName(v) : 'Automatic';
+  }
+  function showVoices(open) {
+    $('voice-head').setAttribute('aria-expanded', open ? 'true' : 'false');
+    $('voice-panel').hidden = !open;
+    if (!open) { if (canSpeak) window.speechSynthesis.cancel(); return; }
+    renderVoices();
+    var on = $('voice-list').querySelector('input:checked');
+    if (on) on.closest('.voice-row').scrollIntoView({ block: 'nearest' });
+  }
+  $('voice-head').addEventListener('click', function () { showVoices($('voice-panel').hidden); });
   function openSettings() {
     closeAccountMenu();
     otherVoices = false;
     settingsDialog.hidden = false;
-    renderVoices();
-    var on = $('voice-list').querySelector('input:checked');
-    if (on) on.closest('.voice-row').scrollIntoView({ block: 'nearest' });
+    showVoiceNow();
+    showVoices(false);
     $('settings-close').focus();
   }
   function closeSettings() {

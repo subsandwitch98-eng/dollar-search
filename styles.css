@@ -1117,7 +1117,19 @@ img { max-width: 100%; }
   .card-save[aria-pressed="true"] .card-save-icon { fill: var(--button-fg); stroke: var(--button-fg); }
   /* Settings pop-up: the voice for Read aloud */
   .dialog.settings-dialog { width: min(28rem, 100%); }
-  .settings-head { font-family: var(--display); font-size: 1.2rem; font-weight: 600; margin: 0.4rem 0 0; color: var(--fg); }
+  /* Each setting is a subheading that opens when it's clicked. */
+  .settings-head { margin: 0.4rem 0 0; }
+  .settings-open {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0 0.75rem; width: 100%; min-height: 3.25rem; box-sizing: border-box; padding: 0.6rem 2.6rem 0.6rem 1.1rem; position: relative;
+    font-family: var(--display); font-size: 1.15rem; font-weight: 600; text-align: left; color: var(--fg); cursor: pointer;
+    background: var(--blush); border: 1px solid var(--pink); border-radius: 1rem;
+  }
+  .settings-open:hover { border-color: var(--accent); }
+  .settings-now { font-family: var(--body); font-size: 0.9rem; font-weight: 600; color: var(--button-fg); margin-left: auto; overflow-wrap: anywhere; }
+  .settings-chevron { position: absolute; right: 1.1rem; top: 50%; font-size: 1.5rem; line-height: 1; color: var(--accent); transform: translateY(-55%); transition: transform 0.15s; }
+  .settings-open[aria-expanded="true"] .settings-chevron { transform: translateY(-50%) rotate(90deg); }
+  .settings-panel { display: grid; gap: 0.6rem; }
+  .settings-panel[hidden] { display: none; }
   .dialog.settings-dialog p { margin: 0; }
   .voice-list { position: relative; display: grid; gap: 0.4rem; max-height: min(24rem, 48vh); overflow-y: auto; padding: 0.2rem; }
   .voice-list:empty { display: none; }

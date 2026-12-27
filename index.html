@@ -588,10 +588,18 @@
       <h2 id="settings-title">Settings</h2>
       <button class="dialog-close" id="settings-close" type="button" aria-label="Close settings">×</button>
     </div>
-    <h3 class="settings-head" id="voice-head">Read aloud voice</h3>
-    <p id="voice-note"></p>
-    <div class="voice-list" id="voice-list" role="radiogroup" aria-labelledby="voice-head"></div>
-    <button class="link-btn voice-more" id="voice-more" type="button" hidden></button>
+    <h3 class="settings-head">
+      <button class="settings-open" id="voice-head" type="button" aria-expanded="false" aria-controls="voice-panel">
+        <span id="voice-title">Read aloud voice</span>
+        <span class="settings-now" id="voice-now"></span>
+        <span class="settings-chevron" aria-hidden="true">›</span>
+      </button>
+    </h3>
+    <div class="settings-panel" id="voice-panel" hidden>
+      <p id="voice-note"></p>
+      <div class="voice-list" id="voice-list" role="radiogroup" aria-labelledby="voice-title"></div>
+      <button class="link-btn voice-more" id="voice-more" type="button" hidden></button>
+    </div>
   </div>
 </div>
 

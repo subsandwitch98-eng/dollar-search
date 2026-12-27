@@ -2265,6 +2265,7 @@
       });
       tools.appendChild(edit);
     }
+    if (owner && canEdit(owner)) tools.appendChild(deleteButton(q));
     body.appendChild(tools);
     // Comments and tips, always open in the reader.
     if (!q.draft) {
@@ -4813,6 +4814,71 @@
     });
   }
 
+  // ---- Deleting research: its likes, comments, poll and uploaded PDF go with it ----
+  // Resolves to a message if it couldn't be deleted, or '' once it's gone.
+  function deleteResearch(q) {
+    return client.from('projects').delete().eq('id', q.id).select('id').then(function (res) {
+      if (res.error) return dbMessage(res.error).replace('Saving failed.', 'Deleting failed.');
+      // The database skips research you can't delete (or that's already gone) without an error.
+      if (!res.data || !res.data.length) return 'That research couldn’t be deleted. Refresh the page and try again.';
+      if (q.pdf) removeStoredPdf(q.pdf);
+      // Anything half-typed on it goes too, so it can't hold up later refreshes.
+      delete commentDrafts[q.id];
+      delete noteDrafts[q.id];
+      delete pollEditing[q.id];
+      state.comments.forEach(function (c) { if (c.projectId === q.id) delete replyDrafts[c.id]; });
+      if (editingId === q.id) editingId = null;
+      if (readerId === q.id) closeReader();
+      // Taken off the page right away, without rebuilding a card that's being edited.
+      var owner = findProfile(q.profileId);
+      if (owner) {
+        owner.projects = owner.projects.filter(function (x) { return x.id !== q.id; });
+        if (owner.drafts) owner.drafts = owner.drafts.filter(function (x) { return x.id !== q.id; });
+      }
+      var card = $('project-' + q.id);
+      if (card) card.remove();
+      showToast('“' + q.title + '” was deleted.');
+      Promise.resolve(refreshing).then(refresh);
+      return '';
+    });
+  }
+  // The Delete button on your own research: the first click asks, the second deletes.
+  function deleteButton(q) {
+    var b = make('button', 'mini-btn delete-btn', 'Delete');
+    b.type = 'button';
+    b.title = 'Delete this research for good';
+    b.setAttribute('aria-label', 'Delete ' + q.title);
+    var armed = false;
+    var timer = null;
+    function disarm() {
+      armed = false;
+      clearTimeout(timer);
+      b.textContent = 'Delete';
+      b.setAttribute('aria-label', 'Delete ' + q.title);
+      b.classList.remove('armed');
+    }
+    b.addEventListener('click', function () {
+      if (!armed) {
+        armed = true;
+        b.textContent = 'Delete for good?';
+        b.setAttribute('aria-label', 'Click again to delete ' + q.title + ' for good');
+        b.classList.add('armed');
+        timer = setTimeout(disarm, 6000);
+        return;
+      }
+      clearTimeout(timer);
+      b.disabled = true;
+      b.textContent = 'Deleting…';
+      deleteResearch(q).then(function (problem) {
+        if (!problem) return;
+        b.disabled = false;
+        disarm();
+        showToast(problem);
+      });
+    });
+    return b;
+  }
+
   function projectCard(p, editable) {
     var card = make('article', 'project' + (isPinned(p) ? ' pinned' : '') + (p.draft ? ' draft' : ''));
     card.id = 'project-' + p.id;
@@ -4985,6 +5051,8 @@
     print.type = 'button';
     print.title = 'Print this research or save it as a PDF';
     print.addEventListener('click', function () { printResearch(p); });
+    // Only the owner can delete a card, not its collaborators.
+    var remove = editable ? deleteButton(p) : null;
     tools.appendChild(print);
     var team = hasTeamNotes(p);
     if (team) {
@@ -5002,6 +5070,7 @@
     }
     var reacts = p.draft ? null : reactionRow(p);
     if (reacts) card.appendChild(reacts);
+    if (remove) tools.appendChild(remove);
     card.appendChild(tools);
     if (team && notesOpen[p.id]) card.appendChild(notesPanel(p));
     if (open) card.appendChild(commentsPanel(p, comments, editable));
@@ -6022,7 +6091,10 @@
         }
         setBusy(buttons, true);
         statusEl.textContent = 'Deleting…';
-        client.from('projects').delete().eq('id', p.id).then(finish);
+        deleteResearch(p).then(function (problem) {
+          setBusy(buttons, false);
+          statusEl.textContent = problem;
+        });
       });
     }
 

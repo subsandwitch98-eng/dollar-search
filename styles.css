@@ -1791,3 +1791,7 @@ img { max-width: 100%; }
   .history-when { font-size: 0.8rem; font-weight: 700; color: var(--muted); }
   .history-title { margin: 0; font-weight: 700; color: var(--fg); overflow-wrap: anywhere; }
   .history-snippet { margin: 0; font-size: 0.85rem; color: var(--muted); overflow-wrap: anywhere; }
+
+  /* Delete on a research card: quiet until you hover it or click it once */
+  .delete-btn { background: transparent; }
+  .delete-btn:hover { border-color: var(--accent); }

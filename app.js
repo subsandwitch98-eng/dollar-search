@@ -73,6 +73,7 @@
   var draftsReady = false;    // research can be saved as a private draft
   var pdfReady = false;       // research cards can have an uploaded PDF
   var collectionsReady = false; // research can be grouped into collections, and keeps its edit history
+  var layoutReady = false;    // research pages can have their own layout, with pictures
   var feedbackReady = false;  // people can send feedback about the website
   var me = null;          // the signed-in account, or null
   var isAdmin = false;    // can edit the homepage, add several profiles and remove any profile
@@ -104,7 +105,8 @@
       status: r.status === 'in-progress' || r.status === 'finished' ? r.status : '',
       draft: r.is_draft === true,
       pdf: typeof r.pdf === 'string' ? r.pdf : '',
-      collection: typeof r.collection === 'string' ? r.collection.trim() : ''
+      collection: typeof r.collection === 'string' ? r.collection.trim() : '',
+      layout: toLayout(r.layout)
     };
   }
   // Selects the newer columns too, falling back to the original ones if the database doesn't have them yet.
@@ -146,7 +148,8 @@
     return Promise.all([
       client.from('site_settings').select('hub_name, hub_intro').eq('id', 1).maybeSingle(),
       selectNewer('profiles', 'pinned_project', 'id, owner_id, name, description, email, avatar, created_at'),
-      selectTiers('projects', [PROJECT_COLUMNS + ', tags, image, updated_at, status, is_draft, published_at, pdf, collection',
+      selectTiers('projects', [PROJECT_COLUMNS + ', tags, image, updated_at, status, is_draft, published_at, pdf, collection, layout',
+        PROJECT_COLUMNS + ', tags, image, updated_at, status, is_draft, published_at, pdf, collection',
         PROJECT_COLUMNS + ', tags, image, updated_at, status, is_draft, published_at, pdf',
         PROJECT_COLUMNS + ', tags, image, updated_at, status, is_draft, published_at',
         PROJECT_COLUMNS + ', tags, image, updated_at, status', PROJECT_COLUMNS + ', tags, image, updated_at', PROJECT_COLUMNS]),
@@ -167,11 +170,12 @@
         state.hubName = res[0].data.hub_name || 'Dollar Search';
         state.hubIntro = res[0].data.hub_intro || '';
       }
-      extrasReady = !res[1].usedFallback && res[2].tier <= 4;
-      statusReady = res[2].tier <= 3;
-      draftsReady = res[2].tier <= 2;
-      pdfReady = res[2].tier <= 1;
-      collectionsReady = res[2].tier === 0;
+      extrasReady = !res[1].usedFallback && res[2].tier <= 5;
+      statusReady = res[2].tier <= 4;
+      draftsReady = res[2].tier <= 3;
+      pdfReady = res[2].tier <= 2;
+      collectionsReady = res[2].tier <= 1;
+      layoutReady = res[2].tier === 0;
       var projects = res[2].data.map(toProject);
       state.profiles = res[1].data.map(function (r) {
         return {
@@ -1698,7 +1702,7 @@
     var id = new URLSearchParams(location.search).get('p');
     if (id && findProfile(id)) showProfile(id, false); else showHome(false);
   }
-  window.addEventListener('popstate', route);
+  window.addEventListener('popstate', function () { if (!readerPopped()) route(); });
   function goHome(e) { if (e) e.preventDefault(); showHome(true); }
   $('brand-name').addEventListener('click', goHome);
   navHome.addEventListener('click', goHome);
@@ -2077,32 +2081,35 @@
     setTimeout(function () { target.classList.remove('flash'); }, 1600);
   }
 
-  // ---- Research reader: the whole research in a pop-up, with its sources, poll, likes and comments ----
+  // ---- Research reader: a full page for one piece of research. The research itself comes first, then a part
+  // with its details, sources, poll, likes and comments. ----
   var readerDialog = $('reader');
+  var readerPage = readerDialog.querySelector('.reader-dialog'); // the part that scrolls
   var readerId = null;
   var readerOpener = null;
+  var skipPop = false; // the next "back" is the reader closing itself
   function openReader(projectId) {
     if (!findProject(projectId)) return;
-    if (readerDialog.hidden) readerOpener = document.activeElement;
+    if (layoutEdit) { askToLeave(); return; }
+    var wasClosed = readerDialog.hidden;
+    if (wasClosed) readerOpener = document.activeElement;
     if (speakingId && speakingId !== projectId) stopSpeaking();
     readerId = projectId;
     closeNotifs();
-    renderReader();
     readerDialog.hidden = false;
-    readerDialog.querySelector('.reader-dialog').scrollTop = 0;
-    $('reader-close').focus();
+    document.documentElement.classList.add('reader-open');
+    // The browser's Back button closes the reader, like leaving a page.
+    if (wasClosed) history.pushState({ reader: true }, '', location.href);
+    renderReader();
+    readerPage.scrollTop = 0;
+    $('reader-close').focus({ preventScroll: true });
   }
-  // Read aloud: the title, who wrote it, the description and the sources' names, read by the browser.
+  // Read aloud: the title, who wrote it, the research and the sources' names, read by the browser.
   // Long text is read a few sentences at a time, because some browsers stop partway through one long piece.
   var canSpeak = 'speechSynthesis' in window && typeof window.SpeechSynthesisUtterance === 'function';
   var speakingId = null;
   var speakToken = 0; // so a stopped reading can't switch off a newer one
-  function readAloud(q) {
-    stopSpeaking();
-    var owner = findProfile(q.profileId);
-    var text = q.title + '.' + (owner ? ' By ' + owner.name + '.' : '') + '\n' + q.description;
-    var names = q.sources.map(function (s) { return s.name || hostOf(cleanLink(s.link) || ''); }).filter(Boolean);
-    if (names.length) text += '\nSources: ' + names.join(', ') + '.';
+  function speechPieces(text) {
     var pieces = [];
     (text.match(/[^.!?\n]+[.!?]*\s*/g) || []).forEach(function (s) {
       s = s.trim();
@@ -2111,16 +2118,35 @@
       if (last >= 0 && pieces[last].length + s.length < 220) pieces[last] += ' ' + s;
       else pieces.push(s);
     });
-    if (!pieces.length) return;
+    return pieces;
+  }
+  function readAloud(q) {
+    stopSpeaking();
+    var owner = findProfile(q.profileId);
     speakingId = q.id;
     var token = ++speakToken;
-    pieces.forEach(function (piece, i) {
-      var u = new SpeechSynthesisUtterance(piece);
-      u.rate = 0.95;
-      if (i === pieces.length - 1) {
-        u.onend = function () { if (token === speakToken) { speakingId = null; renderReader(); } };
-      }
-      window.speechSynthesis.speak(u);
+    var say = function (text, last) {
+      var pieces = speechPieces(text);
+      if (last && !pieces.length) pieces = [' '];
+      pieces.forEach(function (piece, i) {
+        var u = new SpeechSynthesisUtterance(piece);
+        u.rate = 0.95;
+        if (last && i === pieces.length - 1) {
+          u.onend = function () { if (token === speakToken) { speakingId = null; renderReader(); } };
+        }
+        window.speechSynthesis.speak(u);
+      });
+    };
+    // The title starts right away; the rest follows once a linked document's words are ready.
+    say(q.title + '.' + (owner ? ' By ' + owner.name + '.' : ''));
+    var names = q.sources.map(function (s) { return s.name || hostOf(cleanLink(s.link) || ''); }).filter(Boolean);
+    var sources = names.length ? 'Sources: ' + names.join(', ') + '.' : '';
+    Promise.all(pageBlocks(q).map(function (b) {
+      if (b.type === 'about') return q.description;
+      if (b.type === 'research') return shownResearch ? shownResearch.text() : '';
+      return b.type === 'picture' ? b.caption : b.text || '';
+    })).then(function (parts) {
+      if (token === speakToken) say(parts.concat(sources).join('\n'), true);
     });
     renderReader();
   }
@@ -2132,83 +2158,270 @@
     window.speechSynthesis.cancel();
     if (was && readerId) renderReader();
   }
-  function closeReader() {
+  // `leaving`: another page is being opened, so the browser's history is left to it.
+  function closeReader(leaving) {
+    if (readerDialog.hidden) return;
     if (speakingId) stopSpeaking();
+    if (layoutEdit) dropLayoutEdit();
     readerDialog.hidden = true;
+    document.documentElement.classList.remove('reader-open');
     readerId = null;
-    // Remove the preview so a video or document inside stops.
-    $('reader-preview').textContent = '';
-    $('reader-preview').dataset.key = '';
-    if (readerOpener && readerOpener.focus && document.contains(readerOpener)) readerOpener.focus();
+    // Let go of the research so a video or document inside stops.
+    forgetResearch();
+    $('reader-article').textContent = '';
+    $('reader-article').dataset.key = '';
+    if (history.state && history.state.reader) {
+      if (leaving) history.replaceState(null, '', location.href);
+      else { skipPop = true; history.back(); }
+    }
+    if (!leaving && readerOpener && readerOpener.focus && document.contains(readerOpener)) readerOpener.focus();
   }
+  // The Back button, Escape and the browser's Back: asks first if a layout has unsaved changes.
+  function leaveReader() {
+    if (!layoutEdit) { closeReader(); return; }
+    if (layoutEdit.dirty || layoutEdit.saving) { askToLeave(); return; }
+    cancelLayout();
+  }
+  $('reader-close').addEventListener('click', leaveReader);
+  // Returns true when the reader dealt with a "back" itself.
+  function readerPopped() {
+    if (skipPop) { skipPop = false; return true; }
+    if (readerDialog.hidden) return false;
+    if (layoutEdit) {
+      history.pushState({ reader: true }, '', location.href);
+      leaveReader();
+      return true;
+    }
+    closeReader();
+    return true;
+  }
+
+  // ---- What's on a research page ----
+  // Every page is a list of parts. Without a layout of its own it's the description, then the research.
+  var PAGE_FONTS = [['friendly', 'Friendly'], ['book', 'Book'], ['clean', 'Clean']];
+  var PAGE_WIDTHS = [['cozy', 'Cozy'], ['wide', 'Wide']];
+  var PAGE_TITLES = [['left', 'Left'], ['center', 'Center']];
+  var PAGE_PAPERS = [['plain', 'Plain'], ['blush', 'Blush'], ['lavender', 'Lavender'], ['mint', 'Mint'], ['sky', 'Sky']];
+  var PIC_SIZES = [['small', 'Small'], ['medium', 'Medium'], ['full', 'Full width']];
+  var PIC_SIDES = [['left', 'Left'], ['center', 'Center'], ['right', 'Right']];
+  var MAX_PARTS = 60;
+  var PIC_BUCKET = 'research-pictures';
+  var PIC_HOME = String(cfg.supabaseUrl || '').replace(/\/$/, '') + '/storage/v1/object/public/' + PIC_BUCKET + '/';
+  function pick(list, value) { return list.some(function (o) { return o[0] === value; }) ? value : list[0][0]; }
+  // Layouts come from the database as people saved them, so only what's expected is kept.
+  function toLayout(raw) {
+    raw = raw && typeof raw === 'object' ? raw : {};
+    var seen = {};
+    var blocks = !Array.isArray(raw.blocks) ? null : raw.blocks.slice(0, MAX_PARTS).map(function (b) {
+      if (!b || typeof b !== 'object') return null;
+      if (b.type === 'about' || b.type === 'research') {
+        if (seen[b.type]) return null;
+        seen[b.type] = true;
+        return { type: b.type };
+      }
+      if (b.type === 'line') return { type: 'line' };
+      if (b.type === 'heading' || b.type === 'text' || b.type === 'quote') {
+        return typeof b.text === 'string' && b.text.trim() ? { type: b.type, text: b.text } : null;
+      }
+      // Only pictures uploaded to this site are shown.
+      if (b.type === 'picture' && typeof b.src === 'string' && b.src.indexOf(PIC_HOME) === 0) {
+        return { type: 'picture', src: b.src, caption: typeof b.caption === 'string' ? b.caption : '',
+          size: pick(PIC_SIZES.slice(1).concat([PIC_SIZES[0]]), b.size), side: pick([PIC_SIDES[1], PIC_SIDES[0], PIC_SIDES[2]], b.side) };
+      }
+      return null;
+    }).filter(Boolean);
+    return { font: pick(PAGE_FONTS, raw.font), width: pick(PAGE_WIDTHS, raw.width), title: pick(PAGE_TITLES, raw.title),
+      paper: pick(PAGE_PAPERS, raw.paper), blocks: blocks, noResearch: raw.noResearch === true };
+  }
+  function hasResearch(q) { return !!(q.pdf || cleanLink(q.link)); }
+  function pageBlocks(q) {
+    var blocks = q.layout.blocks;
+    if (!blocks) blocks = [{ type: 'about' }, { type: 'research' }];
+    // A link or PDF added after the layout was made still shows up, at the end.
+    else if (!q.layout.noResearch && !blocks.some(function (b) { return b.type === 'research'; })) blocks = blocks.concat({ type: 'research' });
+    return blocks.filter(function (b) {
+      return b.type === 'about' ? !!q.description.trim() : b.type === 'research' ? hasResearch(q) : true;
+    });
+  }
+  function layoutPictures(layout) {
+    return (layout.blocks || []).filter(function (b) { return b.type === 'picture'; }).map(function (b) { return b.src; });
+  }
+  // Text on a page: a blank line starts a new paragraph, and lines starting with "- " make a list.
+  function pageText(text) {
+    var box = make('div', 'art-text');
+    text.split(/\n\s*\n/).forEach(function (para) {
+      var lines = para.split('\n').filter(function (l) { return l.trim(); });
+      if (!lines.length) return;
+      if (lines.every(function (l) { return /^\s*[-•*]\s+/.test(l); })) {
+        var ul = make('ul');
+        lines.forEach(function (l) { ul.appendChild(make('li', null, l.replace(/^\s*[-•*]\s+/, ''))); });
+        box.appendChild(ul);
+      } else {
+        box.appendChild(make('p', null, lines.join('\n')));
+      }
+    });
+    return box;
+  }
+  function pagePicture(b) {
+    var fig = make('figure', 'art-pic size-' + b.size + ' side-' + b.side);
+    var img = make('img');
+    img.src = b.src;
+    img.alt = b.caption || '';
+    img.loading = 'lazy';
+    fig.appendChild(img);
+    if (b.caption) fig.appendChild(make('figcaption', null, b.caption));
+    return fig;
+  }
+  function pagePart(q, b) {
+    if (b.type === 'about') { var about = descriptionNode(q.description); about.classList.add('art-about'); return about; }
+    if (b.type === 'heading') return make('h3', 'art-heading', b.text);
+    if (b.type === 'text') return pageText(b.text);
+    if (b.type === 'quote') return make('blockquote', 'art-quote', b.text);
+    if (b.type === 'line') return make('hr');
+    if (b.type === 'picture') return pagePicture(b);
+    return researchHolder(q);
+  }
+  // The linked or uploaded research. It's kept while its card stays open, so likes, comments and layout
+  // changes don't load it again.
+  var shownResearch = null;
+  function researchHolder(q) {
+    var href = cleanLink(q.link);
+    var key = q.id + ' ' + href + ' ' + q.pdf;
+    if (shownResearch && shownResearch.key === key) return shownResearch.node;
+    forgetResearch();
+    var node = make('div', 'art-research');
+    shownResearch = { key: key, node: node, text: function () { return Promise.resolve(''); }, stop: function () {}, copy: function () { return null; } };
+    var mine = shownResearch;
+    // Started a moment later, once it's on the page.
+    setTimeout(function () {
+      if (shownResearch !== mine) return;
+      var got = window.ResearchContent.show(node, { link: href, pdf: q.pdf, title: q.title });
+      mine.text = got.text;
+      mine.stop = got.stop;
+      mine.copy = got.copy;
+    }, 0);
+    return node;
+  }
+  function forgetResearch() {
+    if (shownResearch) shownResearch.stop();
+    shownResearch = null;
+  }
+  function applyPageStyle(layout) {
+    readerPage.dataset.paper = layout.paper;
+    $('reader-page').className = 'reader-page font-' + layout.font + ' width-' + layout.width + ' title-' + layout.title;
+  }
+
   function renderReader() {
     var q = readerId && findProject(readerId);
     if (!q) { if (!readerDialog.hidden) closeReader(); return; }
+    if (layoutEdit) return; // the page is being edited: leave it alone
     var owner = findProfile(q.profileId);
-    var body = $('reader-body');
-    var keepScroll = readerDialog.querySelector('.reader-dialog').scrollTop;
-    body.textContent = '';
-    var cover = projectImage(q);
-    if (cover) { cover.classList.add('reader-cover'); body.appendChild(cover); }
-    if (q.draft) body.appendChild(make('span', 'draft-tag', 'Private draft · only you can see this'));
-    var title = make('h2', 'reader-title', q.title);
-    title.id = 'reader-title';
-    body.appendChild(title);
-    // Who wrote it, with a button to their portfolio.
-    if (owner) {
-      var by = make('button', 'reader-by');
-      by.type = 'button';
-      var pic = pictureNode(owner.avatar, owner.name);
-      var avatar = make('span', 'avatar reader-avatar', pic ? null : owner.name.charAt(0).toUpperCase());
-      if (pic) avatar.appendChild(pic);
-      avatar.setAttribute('aria-hidden', 'true');
-      by.appendChild(avatar);
-      var who = make('span', 'reader-who');
-      var nm = make('span', 'reader-name');
-      paintName(nm, owner.name);
-      who.appendChild(nm);
-      who.appendChild(make('span', 'reader-open', 'Open portfolio →'));
-      by.appendChild(who);
-      by.addEventListener('click', function () { closeReader(); showOnPortfolio(owner.id, q.id); });
-      body.appendChild(by);
-    }
-    var tags = tagRow(q);
-    if (tags) body.appendChild(tags);
-    body.appendChild(projectMeta(q));
-    var collabLine = collabNames(q);
-    if (collabLine) body.appendChild(collabLine);
-    var series = collectionBox(q);
-    if (series) body.appendChild(series);
-    // Read aloud, using the voices built into the browser.
+    var mineToEdit = canEditProject(q);
+    var keepScroll = readerPage.scrollTop;
+    applyPageStyle(q.layout);
+
+    // The bar at the top: small, so the research is what you see.
+    var bar = $('reader-actions');
+    bar.textContent = '';
     if (canSpeak) {
       var speaking = speakingId === q.id;
       var listen = make('button', 'mini-btn read-aloud' + (speaking ? ' on' : ''), speaking ? '⏹ Stop reading' : '🔊 Read aloud');
       listen.type = 'button';
       listen.setAttribute('aria-pressed', speaking ? 'true' : 'false');
       listen.addEventListener('click', function () { if (speakingId === q.id) stopSpeaking(); else readAloud(q); });
-      body.appendChild(listen);
+      bar.appendChild(listen);
     }
-    body.appendChild(descriptionNode(q.description));
-    // The research's own link: shown right here when the site allows it, with a link to open it in a new tab.
-    // It has its own spot that's only rebuilt for different research, so likes and comments don't reload it.
-    var href = cleanLink(q.link);
-    var previewSpot = $('reader-preview');
-    var previewKey = href || q.pdf ? q.id + ' ' + href + ' ' + q.pdf : '';
-    if (previewSpot.dataset.key !== previewKey) {
-      previewSpot.textContent = '';
-      previewSpot.dataset.key = previewKey;
-      // An uploaded PDF comes first, then the research's link.
-      if (q.pdf) {
-        var pdfBox = make('div', 'preview');
-        pdfBox.appendChild(make('h3', 'reader-head', 'The research (PDF)'));
-        pdfBox.appendChild(pdfFrame(q, 'in-reader'));
-        previewSpot.appendChild(pdfBox);
-      }
-      if (href) previewSpot.appendChild(researchPreview(href));
+    if (mineToEdit && layoutReady) {
+      var custom = make('button', 'mini-btn', 'Customize page');
+      custom.type = 'button';
+      custom.addEventListener('click', function () { startLayout(q); });
+      bar.appendChild(custom);
     }
-    // Everything after the preview goes in the second part of the reader.
-    body = $('reader-rest');
+
+    // Title and author.
+    var body = $('reader-body');
     body.textContent = '';
+    if (q.draft) body.appendChild(make('span', 'draft-tag', 'Private draft · only you can see this'));
+    var title = make('h2', 'reader-title', q.title);
+    title.id = 'reader-title';
+    body.appendChild(title);
+    var line = make('p', 'reader-line');
+    if (owner) {
+      line.appendChild(document.createTextNode('By '));
+      var by = make('button', 'reader-by');
+      by.type = 'button';
+      by.title = 'Open this portfolio';
+      paintName(by, owner.name);
+      by.addEventListener('click', function () { closeReader(true); showOnPortfolio(owner.id, q.id); });
+      line.appendChild(by);
+    }
+    line.appendChild(make('span', 'reader-date', new Date(q.createdAt).toLocaleDateString(undefined, { dateStyle: 'long' })));
+    body.appendChild(line);
+
+    // The research itself, only rebuilt when something on it changed.
+    var article = $('reader-article');
+    var key = JSON.stringify([q.id, q.link, q.pdf, q.image, q.description, q.layout]);
+    if (article.dataset.key !== key) {
+      article.dataset.key = key;
+      article.textContent = '';
+      var cover = projectImage(q);
+      if (cover) { cover.classList.add('reader-cover'); article.appendChild(cover); }
+      var parts = pageBlocks(q);
+      if (!parts.some(function (b) { return b.type === 'research'; })) forgetResearch();
+      parts.forEach(function (b) { article.appendChild(pagePart(q, b)); });
+    }
+
+    renderReaderRest(q, owner, mineToEdit);
+    readerPage.scrollTop = keepScroll;
+  }
+  // Everything about the research, under it.
+  function renderReaderRest(q, owner, mineToEdit) {
+    var body = $('reader-rest');
+    body.hidden = false;
+    body.textContent = '';
+    var tools = make('div', 'project-tools reader-tools');
+    if (!q.draft) {
+      var reacts = reactionRow(q);
+      if (reacts) body.appendChild(reacts);
+      tools.appendChild(researchLikeButton(q));
+      var save = researchSaveButton(q);
+      if (save) tools.appendChild(save);
+    }
+    var print = make('button', 'mini-btn', 'Print');
+    print.type = 'button';
+    print.addEventListener('click', function () { printResearch(q); });
+    tools.appendChild(print);
+    if (mineToEdit) {
+      var edit = make('button', 'mini-btn', 'Edit');
+      edit.type = 'button';
+      edit.addEventListener('click', function () {
+        closeReader(true);
+        if (currentId !== q.profileId) showProfile(q.profileId, true);
+        openProject(q.id);
+        var card = $('project-title-input');
+        if (card) card.closest('.project').scrollIntoView({ block: 'center' });
+      });
+      tools.appendChild(edit);
+    }
+    if (owner && canEdit(owner)) tools.appendChild(deleteButton(q));
+    body.appendChild(tools);
+
+    body.appendChild(make('h3', 'reader-head', 'About this research'));
+    var tags = tagRow(q);
+    if (tags) body.appendChild(tags);
+    body.appendChild(projectMeta(q));
+    var collabLine = collabNames(q);
+    if (collabLine) body.appendChild(collabLine);
+    var href = cleanLink(q.link);
+    if (href || q.pdf) {
+      var original = make('a', 'reader-original', q.pdf ? 'Open the original PDF ↗' : 'Open the original on ' + hostOf(href) + ' ↗');
+      original.href = q.pdf || href;
+      original.target = '_blank';
+      original.rel = 'noopener noreferrer';
+      body.appendChild(original);
+    }
+    var series = collectionBox(q);
+    if (series) body.appendChild(series);
     // Sources, each with a Cite button.
     body.appendChild(make('h3', 'reader-head', 'Sources (' + q.sources.length + ')'));
     if (q.sources.length) {
@@ -2236,127 +2449,318 @@
     } else {
       body.appendChild(make('p', 'cal-empty', 'No sources listed yet.'));
     }
-    var mineToEdit = canEditProject(q);
     var poll = pollBlock(q, mineToEdit);
     if (poll) body.appendChild(poll);
-    if (!q.draft) {
-      var reacts = reactionRow(q);
-      if (reacts) body.appendChild(reacts);
-    }
-    var tools = make('div', 'project-tools reader-tools');
-    if (!q.draft) {
-      tools.appendChild(researchLikeButton(q));
-      var save = researchSaveButton(q);
-      if (save) tools.appendChild(save);
-    }
-    var print = make('button', 'mini-btn', 'Print');
-    print.type = 'button';
-    print.addEventListener('click', function () { printResearch(q); });
-    tools.appendChild(print);
-    if (mineToEdit) {
-      var edit = make('button', 'mini-btn', 'Edit');
-      edit.type = 'button';
-      edit.addEventListener('click', function () {
-        closeReader();
-        if (currentId !== q.profileId) showProfile(q.profileId, true);
-        openProject(q.id);
-        var card = $('project-title-input');
-        if (card) card.closest('.project').scrollIntoView({ block: 'center' });
-      });
-      tools.appendChild(edit);
-    }
-    if (owner && canEdit(owner)) tools.appendChild(deleteButton(q));
-    body.appendChild(tools);
     // Comments and tips, always open in the reader.
     if (!q.draft) {
       body.appendChild(make('h3', 'reader-head', 'Comments'));
       var comments = state.comments.filter(function (c) { return c.projectId === q.id; });
       body.appendChild(commentsPanel(q, comments, !!owner && canEdit(owner)));
     }
-    readerDialog.querySelector('.reader-dialog').scrollTop = keepScroll;
   }
-  // How to show a research link inside the page. Many sites have a special "embed" address for this;
-  // a few (like GitHub) never allow it, so their PDFs go through Google's PDF viewer instead.
-  function embedFor(href) {
-    var u;
-    try { u = new URL(href); } catch (e) { return null; }
-    var host = u.hostname.replace(/^www\./, '');
-    var path = u.pathname;
-    var m;
-    if (host === location.hostname) return null; // never put this site inside itself
-    if (host === 'docs.google.com') {
-      if ((m = path.match(/^\/document\/d\/([\w-]+)/))) return { src: 'https://docs.google.com/document/d/' + m[1] + '/preview', kind: 'doc', name: 'Google Doc' };
-      if ((m = path.match(/^\/presentation\/d\/([\w-]+)/))) return { src: 'https://docs.google.com/presentation/d/' + m[1] + '/embed?start=false', kind: 'slides', name: 'Google Slides' };
-      if ((m = path.match(/^\/spreadsheets\/d\/([\w-]+)/))) return { src: 'https://docs.google.com/spreadsheets/d/' + m[1] + '/preview', kind: 'doc', name: 'Google Sheet' };
-      if ((m = path.match(/^\/forms\/d\/e\/([\w-]+)/))) return { src: 'https://docs.google.com/forms/d/e/' + m[1] + '/viewform?embedded=true', kind: 'doc', name: 'Google Form' };
-    }
-    if (host === 'drive.google.com' && (m = path.match(/^\/file\/d\/([\w-]+)/))) {
-      return { src: 'https://drive.google.com/file/d/' + m[1] + '/preview', kind: 'doc', name: 'Google Drive file' };
-    }
-    var video = null;
-    if (host === 'youtube.com' || host === 'm.youtube.com') {
-      video = u.searchParams.get('v') || ((m = path.match(/^\/(?:shorts|embed|live)\/([\w-]+)/)) && m[1]);
-    } else if (host === 'youtu.be') {
-      video = path.slice(1).split('/')[0];
-    }
-    if (video) return { src: 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(video), kind: 'video', name: 'YouTube video' };
-    if (host === 'vimeo.com' && (m = path.match(/^\/(\d+)/))) return { src: 'https://player.vimeo.com/video/' + m[1], kind: 'video', name: 'Vimeo video' };
-    if (host === 'canva.com' && (m = path.match(/^\/design\/([\w-]+)/))) return { src: 'https://www.canva.com/design/' + m[1] + '/view?embed', kind: 'slides', name: 'Canva design' };
-    // A file on GitHub: its raw copy can be shown (PDFs through a PDF viewer).
-    var raw = href;
-    if (host === 'github.com' && (m = path.match(/^\/([^/]+)\/([^/]+)\/blob\/(.+)$/))) {
-      raw = 'https://raw.githubusercontent.com/' + m[1] + '/' + m[2] + '/' + m[3];
-    }
-    if (/\.pdf$/i.test(new URL(raw).pathname)) {
-      return { src: 'https://docs.google.com/viewer?embedded=true&url=' + encodeURIComponent(raw), kind: 'doc', name: 'PDF' };
-    }
-    if (/\.(png|jpe?g|gif|webp|svg)$/i.test(path)) return { src: raw, kind: 'image', name: 'picture' };
-    if (host === 'github.com') return null; // GitHub pages refuse to be shown inside other sites
-    return { src: href, kind: 'page', name: hostOf(href) };
+
+  // ---- Customize page: how a research page looks, and its parts (supabase/layouts.sql) ----
+  var layoutEdit = null; // { id, draft, dirty, saving, asking, error, uploading, added: [pictures uploaded this time] }
+  var PART_NAMES = { about: 'Description', research: 'Your research', heading: 'Heading', text: 'Text', quote: 'Quote', line: 'Line', picture: 'Picture' };
+  var MAX_LENGTH = { heading: 150, text: 8000, quote: 600, caption: 200 };
+  function startLayout(q) {
+    if (layoutEdit) return;
+    if (speakingId) stopSpeaking();
+    var draft = JSON.parse(JSON.stringify(q.layout));
+    draft.blocks = JSON.parse(JSON.stringify(pageBlocks(q)));
+    layoutEdit = { id: q.id, draft: draft, dirty: false, saving: false, asking: false, error: '', uploading: 0, added: [] };
+    $('reader-article').dataset.key = '';
+    $('reader-rest').hidden = true;
+    renderLayoutBar();
+    renderLayoutParts();
+    readerPage.scrollTop = 0;
   }
-  function researchPreview(href) {
-    var box = make('div', 'preview');
-    var embed = embedFor(href);
-    var head = make('div', 'preview-head');
-    head.appendChild(make('h3', 'reader-head', 'The research'));
-    var open = make('a', 'preview-open', 'Open in a new tab ↗');
-    open.href = href;
-    open.target = '_blank';
-    open.rel = 'noopener noreferrer';
-    head.appendChild(open);
-    box.appendChild(head);
-    if (!embed) {
-      box.appendChild(make('p', 'preview-note', hostOf(href) + ' doesn’t let other sites show its pages, so open it in a new tab to read it.'));
-      return box;
-    }
-    var frameBox = make('div', 'preview-frame ' + embed.kind);
-    if (embed.kind === 'image') {
-      var img = make('img');
-      img.src = embed.src;
-      img.alt = 'The research';
-      img.referrerPolicy = 'no-referrer';
-      frameBox.appendChild(img);
+  function layoutChanged() {
+    layoutEdit.dirty = true;
+    if (layoutEdit.error) { layoutEdit.error = ''; renderLayoutBar(); }
+  }
+  // Pictures are only taken out of storage when no saved page uses them.
+  function removePictures(list) {
+    var mine = list.filter(function (src) { return me && src.indexOf(PIC_HOME + me.id + '/') === 0; });
+    if (mine.length) client.storage.from(PIC_BUCKET).remove(mine.map(function (src) { return decodeURIComponent(src.slice(PIC_HOME.length)); })).then(function () {});
+  }
+  function dropLayoutEdit() {
+    var added = layoutEdit.added;
+    layoutEdit = null;
+    removePictures(added);
+  }
+  function cancelLayout() {
+    dropLayoutEdit();
+    renderReader();
+    renderAll(); // anything new that arrived while editing
+  }
+  function askToLeave() {
+    if (!layoutEdit || layoutEdit.saving) return;
+    layoutEdit.asking = true;
+    renderLayoutBar();
+    var first = $('reader-actions').querySelector('button');
+    if (first) first.focus();
+  }
+  function renderLayoutBar() {
+    var bar = $('reader-actions');
+    bar.textContent = '';
+    var button = function (text, cls, run) {
+      var b = make('button', 'mini-btn ' + (cls || ''), text);
+      b.type = 'button';
+      b.disabled = layoutEdit.saving || (cls === 'layout-save' && layoutEdit.uploading > 0);
+      b.addEventListener('click', run);
+      bar.appendChild(b);
+    };
+    var note = layoutEdit.error || (layoutEdit.asking ? 'You have changes that aren’t saved.' : '');
+    if (note) { var said = make('span', 'layout-note', note); said.setAttribute('role', 'alert'); bar.appendChild(said); }
+    button(layoutEdit.saving ? 'Saving…' : layoutEdit.uploading ? 'Adding picture…' : 'Save page', 'layout-save', saveLayout);
+    if (layoutEdit.asking) {
+      button('Throw them away', '', cancelLayout);
+      button('Keep editing', '', function () { layoutEdit.asking = false; renderLayoutBar(); });
     } else {
-      var frame = make('iframe');
-      frame.src = embed.src;
-      frame.title = 'The research: ' + embed.name;
-      frame.referrerPolicy = 'no-referrer';
-      // The page inside can run, but it can't take over this site.
-      frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-presentation allow-forms');
-      frame.setAttribute('allow', 'fullscreen; picture-in-picture');
-      frame.allowFullscreen = true;
-      frameBox.appendChild(frame);
+      button('Cancel', '', function () { if (layoutEdit.dirty) askToLeave(); else cancelLayout(); });
     }
-    box.appendChild(frameBox);
-    box.appendChild(make('p', 'preview-note', embed.kind === 'page'
-      ? 'Showing ' + embed.name + ' here. If it stays blank, that site doesn’t allow previews. Use Open in a new tab.'
-      : embed.kind === 'doc'
-        ? 'If it asks you to sign in or stays blank, the owner needs to share it as “Anyone with the link can view”.'
-        : 'Showing the ' + embed.name + ' here.'));
-    return box;
   }
-  $('reader-close').addEventListener('click', closeReader);
-  readerDialog.addEventListener('click', function (e) { if (e.target === readerDialog) closeReader(); });
+  function choiceRow(name, options, value, change) {
+    var row = make('div', 'layout-choice');
+    row.setAttribute('role', 'group');
+    row.setAttribute('aria-label', name);
+    row.appendChild(make('span', 'layout-label', name));
+    options.forEach(function (o) {
+      var b = make('button', 'chip layout-chip opt-' + o[0], o[1]);
+      b.type = 'button';
+      b.setAttribute('aria-pressed', o[0] === value ? 'true' : 'false');
+      b.addEventListener('click', function () {
+        Array.prototype.forEach.call(row.querySelectorAll('button'), function (x) { x.setAttribute('aria-pressed', x === b ? 'true' : 'false'); });
+        change(o[0]);
+        layoutChanged();
+      });
+      row.appendChild(b);
+    });
+    return row;
+  }
+  // `focus`: the number of the part to put the cursor in.
+  function renderLayoutParts(focus) {
+    var q = findProject(layoutEdit.id);
+    var draft = layoutEdit.draft;
+    var box = $('reader-article');
+    var keepScroll = readerPage.scrollTop;
+    box.textContent = '';
+    applyPageStyle(draft);
+    var styles = make('div', 'layout-styles');
+    [['Letters', 'font', PAGE_FONTS], ['Page width', 'width', PAGE_WIDTHS], ['Title', 'title', PAGE_TITLES], ['Page color', 'paper', PAGE_PAPERS]].forEach(function (s) {
+      styles.appendChild(choiceRow(s[0], s[2], draft[s[1]], function (v) { draft[s[1]] = v; applyPageStyle(draft); }));
+    });
+    box.appendChild(styles);
+    draft.blocks.forEach(function (b, i) {
+      box.appendChild(addPartRow(q, i, false));
+      box.appendChild(partEditor(q, b, i));
+    });
+    box.appendChild(addPartRow(q, draft.blocks.length, true));
+    readerPage.scrollTop = keepScroll;
+    if (focus != null) {
+      var target = box.querySelectorAll('.layout-part')[focus];
+      if (target) {
+        target.scrollIntoView({ block: 'nearest' });
+        var input = target.querySelector('textarea, input') || target.querySelector('button');
+        if (input) input.focus({ preventScroll: true });
+      }
+    }
+  }
+  function partEditor(q, b, i) {
+    var blocks = layoutEdit.draft.blocks;
+    var part = make('section', 'layout-part');
+    part.setAttribute('aria-label', PART_NAMES[b.type]);
+    var head = make('div', 'layout-part-head');
+    head.appendChild(make('span', 'layout-label', PART_NAMES[b.type]));
+    var tool = function (text, label, off, run) {
+      var t = make('button', 'layout-tool', text);
+      t.type = 'button';
+      t.disabled = off;
+      t.title = label;
+      t.setAttribute('aria-label', label + ': ' + PART_NAMES[b.type]);
+      t.addEventListener('click', run);
+      head.appendChild(t);
+    };
+    var move = function (by) { blocks.splice(i, 1); blocks.splice(i + by, 0, b); layoutChanged(); renderLayoutParts(i + by); };
+    tool('↑', 'Move up', i === 0, function () { move(-1); });
+    tool('↓', 'Move down', i === blocks.length - 1, function () { move(1); });
+    tool('×', 'Take off the page', false, function () {
+      blocks.splice(i, 1);
+      layoutChanged();
+      renderLayoutParts(Math.min(i, blocks.length - 1));
+    });
+    part.appendChild(head);
+
+    if (b.type === 'about') {
+      part.appendChild(pagePart(q, b));
+      part.appendChild(make('p', 'layout-hint', 'To change these words, use Edit on the research card.'));
+    } else if (b.type === 'research') {
+      part.appendChild(make('p', 'layout-hint', (q.pdf ? 'Your PDF' : 'Your research from ' + hostOf(cleanLink(q.link))) + ' shows here on the page.'));
+    } else if (b.type === 'line') {
+      part.appendChild(make('hr'));
+    } else if (b.type === 'picture') {
+      var pic = pagePicture({ src: b.src, size: b.size, side: b.side, caption: '' });
+      part.appendChild(pic);
+      var look = function () { pic.className = 'art-pic size-' + b.size + ' side-' + b.side; };
+      part.appendChild(choiceRow('Size', PIC_SIZES, b.size, function (v) { b.size = v; look(); }));
+      part.appendChild(choiceRow('Place', PIC_SIDES, b.side, function (v) { b.side = v; look(); }));
+      var caption = make('input', 'layout-input');
+      caption.type = 'text';
+      caption.maxLength = MAX_LENGTH.caption;
+      caption.placeholder = 'Caption: what does it show?';
+      caption.setAttribute('aria-label', 'Picture caption');
+      caption.value = b.caption;
+      caption.addEventListener('input', function () { b.caption = caption.value; layoutChanged(); });
+      part.appendChild(caption);
+    } else {
+      var input = make('textarea', 'layout-input is-' + b.type);
+      input.rows = 1;
+      input.maxLength = MAX_LENGTH[b.type];
+      input.placeholder = b.type === 'heading' ? 'Type a heading' : b.type === 'quote' ? 'Type a quote' : 'Type here. Leave an empty line between paragraphs. Start lines with - to make a list.';
+      input.setAttribute('aria-label', PART_NAMES[b.type]);
+      input.value = b.text;
+      var grow = function () { input.style.height = 'auto'; input.style.height = input.scrollHeight + 2 + 'px'; };
+      input.addEventListener('input', function () {
+        if (b.type === 'heading') input.value = input.value.replace(/\n/g, ' ');
+        b.text = input.value;
+        grow();
+        layoutChanged();
+      });
+      part.appendChild(input);
+      setTimeout(grow, 0);
+    }
+    return part;
+  }
+  // "+" between parts, opened up at the end of the page.
+  function addPartRow(q, at, open) {
+    var row = make('div', 'layout-add');
+    var fill = function () {
+      row.textContent = '';
+      row.classList.add('open');
+      var types = ['text', 'heading', 'picture', 'quote', 'line'];
+      ['about', 'research'].forEach(function (t) {
+        var there = layoutEdit.draft.blocks.some(function (b) { return b.type === t; });
+        if (!there && (t === 'about' ? q.description.trim() : hasResearch(q))) types.push(t);
+      });
+      types.forEach(function (t) {
+        var b = make('button', 'mini-btn', '+ ' + PART_NAMES[t]);
+        b.type = 'button';
+        b.addEventListener('click', function () {
+          if (layoutEdit.draft.blocks.length >= MAX_PARTS) { showToast('A page can have up to ' + MAX_PARTS + ' parts.'); return; }
+          if (t === 'picture') choosePictures(at); else addParts(at, [/^(text|heading|quote)$/.test(t) ? { type: t, text: '' } : { type: t }]);
+        });
+        row.appendChild(b);
+      });
+    };
+    if (open) { fill(); return row; }
+    var plus = make('button', 'layout-plus', '+');
+    plus.type = 'button';
+    plus.title = 'Add something here';
+    plus.setAttribute('aria-label', 'Add something here');
+    plus.addEventListener('click', function () { fill(); row.querySelector('button').focus(); });
+    row.appendChild(plus);
+    return row;
+  }
+  function addParts(at, parts) {
+    var blocks = layoutEdit.draft.blocks;
+    Array.prototype.splice.apply(blocks, [Math.min(at, blocks.length), 0].concat(parts));
+    layoutChanged();
+    renderLayoutParts(Math.min(at, blocks.length - 1));
+  }
+  function choosePictures(at) {
+    var input = make('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.multiple = true;
+    input.addEventListener('change', function () { addPictures(at, Array.prototype.slice.call(input.files)); });
+    input.click();
+  }
+  function addPictures(at, files) {
+    var edit = layoutEdit;
+    if (!edit || !files.length) return;
+    files = files.slice(0, Math.max(0, MAX_PARTS - edit.draft.blocks.length));
+    edit.uploading++;
+    edit.error = '';
+    renderLayoutBar();
+    var problem = '';
+    Promise.all(files.map(function (file) {
+      return shrinkPicture(file).then(uploadPicture).then(function (src) {
+        // Editing was cancelled while it uploaded.
+        if (layoutEdit !== edit) { removePictures([src]); return null; }
+        edit.added.push(src);
+        return { type: 'picture', src: src, caption: '', size: 'medium', side: 'center' };
+      }, function (err) {
+        problem = err && err.unreadable ? '“' + file.name + '” can’t be used. Try a JPG or PNG picture.' : 'The picture couldn’t be uploaded. Check your connection and try again.';
+        return null;
+      });
+    })).then(function (parts) {
+      if (layoutEdit !== edit) return;
+      edit.uploading--;
+      parts = parts.filter(Boolean);
+      if (parts.length) addParts(at, parts);
+      edit.error = problem;
+      renderLayoutBar();
+    });
+  }
+  // Pictures are made smaller before uploading, so pages open fast. This also takes out hidden details a
+  // phone saves in a photo, like where it was taken.
+  var PIC_WIDEST = 1600;
+  function shrinkPicture(file) {
+    var unreadable = function () { var e = new Error('unreadable'); e.unreadable = true; throw e; };
+    return createImageBitmap(file).catch(unreadable).then(function (bmp) {
+      var scale = Math.min(1, PIC_WIDEST / Math.max(bmp.width, bmp.height));
+      var canvas = make('canvas');
+      canvas.width = Math.max(1, Math.round(bmp.width * scale));
+      canvas.height = Math.max(1, Math.round(bmp.height * scale));
+      canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      bmp.close();
+      var save = function (type) { return new Promise(function (ok) { canvas.toBlob(ok, type, 0.86); }); };
+      if (file.type === 'image/jpeg') return save('image/jpeg');
+      // Other kinds can be see-through. Browsers that can't make WebP give a PNG here.
+      return save('image/webp');
+    }).then(function (blob) { return blob || unreadable(); });
+  }
+  function uploadPicture(blob) {
+    var path = me.id + '/' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.' + blob.type.replace('image/', '').replace('jpeg', 'jpg');
+    return client.storage.from(PIC_BUCKET).upload(path, blob, { contentType: blob.type, upsert: false, cacheControl: '31536000' }).then(function (res) {
+      if (res.error) throw res.error;
+      return PIC_HOME + path;
+    });
+  }
+  function saveLayout() {
+    var edit = layoutEdit;
+    var q = findProject(edit.id);
+    if (!q || edit.saving || edit.uploading) return;
+    var layout = toLayout(edit.draft); // leaves out empty parts
+    layout.noResearch = hasResearch(q) && !layout.blocks.some(function (b) { return b.type === 'research'; });
+    var words = layout.blocks.map(function (b) { return (b.text || '') + ' ' + (b.caption || ''); }).join(' ');
+    if (unkind(words)) { edit.error = 'Please keep it kind. Try saying that another way.'; renderLayoutBar(); return; }
+    edit.saving = true;
+    edit.asking = false;
+    edit.error = '';
+    renderLayoutBar();
+    client.from('projects').update({ layout: layout }).eq('id', q.id).select('id').then(function (res) {
+      if (layoutEdit !== edit) return;
+      edit.saving = false;
+      if (res.error || !res.data || !res.data.length) {
+        edit.error = res.error ? dbMessage(res.error) : 'That couldn’t be saved. Refresh the page and try again.';
+        renderLayoutBar();
+        return;
+      }
+      // Pictures that were taken off the page aren't needed anymore.
+      var used = layoutPictures(layout);
+      var unused = layoutPictures(q.layout).concat(edit.added).filter(function (src) { return used.indexOf(src) < 0; });
+      layoutEdit = null;
+      q.layout = layout;
+      removePictures(unused);
+      renderReader();
+      readerPage.scrollTop = 0;
+      showToast('Your page is saved.');
+      refresh();
+    });
+  }
+  window.addEventListener('beforeunload', function (e) { if (layoutEdit && layoutEdit.dirty) e.preventDefault(); });
 
   // ---- Home: Top research this week, ranked by likes from the last 7 days ----
   var TOP_LIMIT = 5;
@@ -4417,7 +4821,8 @@
     return row;
   }
   function readMinutes(q) {
-    var text = q.title + ' ' + q.description + ' ' + q.sources.map(function (s) { return s.name; }).join(' ');
+    var text = q.title + ' ' + q.description + ' ' + q.sources.map(function (s) { return s.name; }).join(' ') + ' ' +
+      (q.layout.blocks || []).map(function (b) { return b.text || ''; }).join(' ');
     var words = text.trim().split(/\s+/).filter(Boolean).length;
     return Math.max(1, Math.round(words / 200));
   }
@@ -4763,7 +5168,13 @@
       ' · ' + new Date(q.updatedAt || q.createdAt).toLocaleDateString(undefined, { dateStyle: 'long' }) +
       (q.status ? ' · ' + (q.status === 'finished' ? 'Finished' : 'In progress') : '') +
       (q.tags.length ? ' · ' + q.tags.join(', ') : '')));
-    sheet.appendChild(descriptionNode(q.description));
+    // The page as it's laid out. A linked document's words are included when it's open in the reader.
+    pageBlocks(q).forEach(function (b) {
+      if (b.type !== 'research') { sheet.appendChild(pagePart(q, b)); return; }
+      var copy = readerId === q.id && shownResearch && shownResearch.copy();
+      if (copy) sheet.appendChild(copy);
+    });
+    Array.prototype.forEach.call(sheet.querySelectorAll('img'), function (img) { img.loading = 'eager'; });
     var href = cleanLink(q.link);
     if (href) sheet.appendChild(make('p', 'print-link', 'Link: ' + href));
     var poll = pollsReady && state.polls[q.id];
@@ -4794,7 +5205,9 @@
       window.removeEventListener('afterprint', done);
     };
     window.addEventListener('afterprint', done);
-    window.print();
+    // Pictures get a moment to load, so they aren't missing on paper.
+    var pics = Array.prototype.map.call(sheet.querySelectorAll('img'), function (img) { return img.decode().catch(function () {}); });
+    Promise.race([Promise.all(pics), new Promise(function (ok) { setTimeout(ok, 4000); })]).then(function () { window.print(); });
   }
 
   function isPinned(q) {
@@ -4822,6 +5235,7 @@
       // The database skips research you can't delete (or that's already gone) without an error.
       if (!res.data || !res.data.length) return 'That research couldn’t be deleted. Refresh the page and try again.';
       if (q.pdf) removeStoredPdf(q.pdf);
+      removePictures(layoutPictures(q.layout));
       // Anything half-typed on it goes too, so it can't hold up later refreshes.
       delete commentDrafts[q.id];
       delete noteDrafts[q.id];
@@ -5038,6 +5452,12 @@
       edit.type = 'button';
       edit.addEventListener('click', function () { openProject(p.id); });
       tools.appendChild(edit);
+      if (layoutReady) {
+        var pageBtn = make('button', 'mini-btn', 'Customize page');
+        pageBtn.type = 'button';
+        pageBtn.addEventListener('click', function () { openReader(p.id); startLayout(p); });
+        tools.appendChild(pageBtn);
+      }
     }
     if (editable && extrasReady) {
       var pin = make('button', 'mini-btn pin-btn', isPinned(p) ? 'Unpin' : 'Pin');
@@ -7481,7 +7901,7 @@
     if (!msgDialog.hidden) { closeMessages(); return; }
     if (!reportDialog.hidden) { closeReport(); return; }
     if (!tourDialog.hidden) { closeTour(); return; }
-    if (!readerDialog.hidden) { closeReader(); return; }
+    if (!readerDialog.hidden) { leaveReader(); return; }
     if (!adminDialog.hidden) { closeAdmin(); return; }
     if (!shopDialog.hidden) { closeShop(); return; }
     if (!notifPanel.hidden) { closeNotifs(); bellBtn.focus(); }
@@ -7690,7 +8110,7 @@
     var typingNotes = (!!document.activeElement && document.activeElement.classList.contains('notes-input')) ||
       Object.keys(pollEditing).some(function (k) { return pollEditing[k]; }) || calEditing !== null ||
       $('feedback-box').contains(document.activeElement);
-    return editingId !== null || !form.hidden || !picForm.hidden || addingProfile || !hubForm.hidden || typingComment || typingCollab || typingNotes;
+    return editingId !== null || layoutEdit !== null || !form.hidden || !picForm.hidden || addingProfile || !hubForm.hidden || typingComment || typingCollab || typingNotes;
   }
   var routed = false;
   function renderAll() {

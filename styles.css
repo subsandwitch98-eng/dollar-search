@@ -1636,7 +1636,16 @@ img { max-width: 100%; }
   }
   .project-read:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
   .project.openable { cursor: pointer; transition: box-shadow 0.15s, transform 0.15s; }
-  .project.openable:hover { box-shadow: 0 12px 28px rgba(142, 53, 83, 0.14); }
+  .project.openable:hover { border-color: var(--accent); box-shadow: 0 12px 28px rgba(142, 53, 83, 0.14); }
+  .read-btn {
+    width: 100%; min-height: 2.75rem; margin-top: auto; padding: 0.5rem 1rem; cursor: pointer;
+    font-family: var(--body); font-weight: 700; font-size: 1rem; line-height: 1.2;
+    color: var(--surface); background: var(--button-fg); border: 1px solid var(--button-fg); border-radius: 999px;
+  }
+  .read-btn ~ .project-tools { margin-top: 0; }
+  .read-arrow { display: inline-block; transition: transform 0.15s; }
+  .project.openable:hover .read-arrow { transform: translateX(0.3rem); }
+  @media (prefers-reduced-motion: reduce) { .read-arrow { transition: none; } }
   .project.openable .project-tools, .project.openable .comments, .project.openable form { cursor: auto; }
 
   /* The reader: a full page for one piece of research, with a slim bar at the top */

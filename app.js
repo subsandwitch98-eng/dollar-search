@@ -5700,6 +5700,16 @@
     var poll = pollBlock(p, mineToEdit);
     if (poll) card.appendChild(poll);
 
+    // Says plainly what clicking the card does.
+    var readBtn = make('button', 'read-btn', 'Read the research ');
+    readBtn.type = 'button';
+    readBtn.setAttribute('aria-label', 'Read the research: ' + p.title);
+    var readArrow = make('span', 'read-arrow', '→');
+    readArrow.setAttribute('aria-hidden', 'true');
+    readBtn.appendChild(readArrow);
+    readBtn.addEventListener('click', function () { openReader(p.id); });
+    card.appendChild(readBtn);
+
     // Footer: research likes for everyone to see; only other people's research can be liked.
     var tools = make('div', 'project-tools');
     // Drafts are private, so they have no likes, comments or saving until they're published.

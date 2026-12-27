@@ -1,12 +1,15 @@
-# Supabase pauses free projects after about a week with no activity, which takes the site's accounts and data offline.
-# This pings the database twice a week so the project always counts as active.
+# Supabase pauses free projects that get too little database activity over a week, which takes the site's accounts and data offline.
+# Its guide says "a few user requests to the database each day" is typically enough, so this reads a few public tables
+# three times a day. (One request twice a week wasn't enough: the project was paused in December 2026 anyway.)
+# This makes a pause much less likely but can't rule it out; only a paid Supabase plan does.
+# https://supabase.com/docs/guides/platform/free-project-pausing
 # The URL and publishable key are read from config.js (they're public by design), so there's nothing to set up.
 name: Keep Supabase awake
 
 on:
   schedule:
-    - cron: "23 9 * * 1,4"   # Mondays and Thursdays, 09:23 UTC
-  workflow_dispatch:          # lets you run it by hand from the Actions tab
+    - cron: "41 5,13,21 * * *"   # every day at 05:41, 13:41 and 21:41 UTC
+  workflow_dispatch:              # lets you run it by hand from the Actions tab
 
 permissions:
   contents: read
@@ -22,20 +25,28 @@ jobs:
           sparse-checkout: config.js
           sparse-checkout-cone-mode: false
 
-      - name: Ping the dollar-search database
+      - name: Query the dollar-search database
         run: |
           URL=$(grep -oE "supabaseUrl: *['\"][^'\"]+['\"]" config.js | sed -E "s/.*['\"]([^'\"]+)['\"]/\1/")
           KEY=$(grep -oE "supabaseKey: *['\"][^'\"]+['\"]" config.js | sed -E "s/.*['\"]([^'\"]+)['\"]/\1/")
-          if [ -z "$URL" ] || [ -z "$KEY" ]; then echo "Couldn't read the Supabase settings from config.js"; exit 1; fi
-          for attempt in 1 2 3; do
-            code=$(curl -s -o /tmp/body -w '%{http_code}' -H "apikey: $KEY" "$URL/rest/v1/profiles?select=id&limit=1")
-            echo "Attempt $attempt: HTTP $code"
-            if [ "$code" = "200" ]; then echo "Supabase is awake."; exit 0; fi
-            sleep 20
+          if [ -z "$URL" ] || [ -z "$KEY" ]; then echo "::error::Couldn't read the Supabase settings from config.js"; exit 1; fi
+          failed=0
+          for table in profiles projects project_comments; do
+            ok=0
+            for attempt in 1 2 3; do
+              # "|| true": when the project is paused its address doesn't exist and curl itself fails; keep going so the advice below is shown
+              code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "apikey: $KEY" "$URL/rest/v1/$table?select=id&limit=5" || true)
+              echo "$table, attempt $attempt: HTTP $code"
+              if [ "$code" = "200" ]; then ok=1; break; fi
+              sleep "${RETRY_WAIT:-15}"
+            done
+            if [ "$ok" = 0 ]; then failed=1; break; fi
           done
-          echo "Supabase didn't answer. If the project shows as paused at supabase.com/dashboard, click Resume project."
-          cat /tmp/body || true
-          exit 1
+          if [ "$failed" = 1 ]; then
+            echo "::error::Supabase didn't answer, so accounts and data on dollar-search are probably down. If the project shows as paused at https://supabase.com/dashboard, click Resume project."
+            exit 1
+          fi
+          echo "Supabase is awake."
 
       # GitHub switches off scheduled jobs in public repos after 60 days without repo activity.
       # Re-enabling the workflow on every run keeps it from being switched off.

@@ -2142,6 +2142,8 @@
     var names = q.sources.map(function (s) { return s.name || hostOf(cleanLink(s.link) || ''); }).filter(Boolean);
     var sources = names.length ? 'Sources: ' + names.join(', ') + '.' : '';
     Promise.all(pageBlocks(q).map(function (b) {
+      // Parts inside a document are read along with it.
+      if (b.in && shownResearch && shownResearch.copy()) return '';
       if (b.type === 'about') return q.description;
       if (b.type === 'research') return shownResearch ? shownResearch.text() : '';
       return b.type === 'picture' ? b.caption : b.text || '';
@@ -2212,8 +2214,7 @@
   function toLayout(raw) {
     raw = raw && typeof raw === 'object' ? raw : {};
     var seen = {};
-    var blocks = !Array.isArray(raw.blocks) ? null : raw.blocks.slice(0, MAX_PARTS).map(function (b) {
-      if (!b || typeof b !== 'object') return null;
+    var toBlock = function (b) {
       if (b.type === 'about' || b.type === 'research') {
         if (seen[b.type]) return null;
         seen[b.type] = true;
@@ -2229,6 +2230,14 @@
           size: pick(PIC_SIZES.slice(1).concat([PIC_SIZES[0]]), b.size), side: pick([PIC_SIDES[1], PIC_SIDES[0], PIC_SIDES[2]], b.side) };
       }
       return null;
+    };
+    var blocks = !Array.isArray(raw.blocks) ? null : raw.blocks.slice(0, MAX_PARTS).map(function (b) {
+      var out = b && typeof b === 'object' ? toBlock(b) : null;
+      // `in`: placed inside the research, after this many of its pieces (and the words of the piece before it).
+      if (out && out.type !== 'research' && b.in && b.in.after > 0) {
+        out.in = { after: Math.min(Math.floor(b.in.after), 5000), words: typeof b.in.words === 'string' ? b.in.words.slice(0, 60) : '' };
+      }
+      return out;
     }).filter(Boolean);
     return { font: pick(PAGE_FONTS, raw.font), width: pick(PAGE_WIDTHS, raw.width), title: pick(PAGE_TITLES, raw.title),
       paper: pick(PAGE_PAPERS, raw.paper), blocks: blocks, noResearch: raw.noResearch === true };
@@ -2292,6 +2301,8 @@
     var node = make('div', 'art-research');
     shownResearch = { key: key, node: node, text: function () { return Promise.resolve(''); }, stop: function () {}, copy: function () { return null; } };
     var mine = shownResearch;
+    var done;
+    mine.ready = new Promise(function (ok) { done = ok; });
     // Started a moment later, once it's on the page.
     setTimeout(function () {
       if (shownResearch !== mine) return;
@@ -2299,6 +2310,7 @@
       mine.text = got.text;
       mine.stop = got.stop;
       mine.copy = got.copy;
+      got.ready.then(function () { mine.loaded = true; done(); });
     }, 0);
     return node;
   }
@@ -2306,7 +2318,46 @@
     if (shownResearch) shownResearch.stop();
     shownResearch = null;
   }
+  // ---- Parts placed inside the research, between its paragraphs or pages ----
+  // The element whose children are the research's pieces, once it has loaded (nothing for a frame or a picture).
+  function researchPieces() {
+    return shownResearch && shownResearch.loaded ? shownResearch.node.querySelector(':scope > .art-doc, :scope > .art-pdf') : null;
+  }
+  function pieceWords(inner, piece) { return inner.classList.contains('art-pdf') ? '' : piece.textContent.trim().replace(/\s+/g, ' ').slice(0, 60); }
+  // Until the research has loaded, these parts wait right after it. If it changed since the page was laid out,
+  // each part follows the words it was placed after.
+  var settling = 0;
+  function settleParts(items) {
+    var turn = ++settling;
+    var research = shownResearch;
+    if (!research) return;
+    items.forEach(function (it) { it.node.waiting = true; });
+    var settle = function () {
+      if (turn !== settling || shownResearch !== research) return;
+      var inner = researchPieces();
+      if (!inner) return;
+      Array.prototype.slice.call(inner.children).forEach(function (x) { if (x.placed || x.block) x.remove(); });
+      var pieces = Array.prototype.slice.call(inner.children);
+      items.forEach(function (it) {
+        if (!it.node.isConnected || !it.node.waiting) return; // taken off or moved in the meantime
+        var after = Math.min(it.block.in.after, pieces.length);
+        var words = it.block.in.words;
+        if (words && (!pieces[after - 1] || pieceWords(inner, pieces[after - 1]) !== words)) {
+          var best = -1;
+          pieces.forEach(function (p, i) {
+            if (pieceWords(inner, p) === words && (best < 0 || Math.abs(i + 1 - after) < Math.abs(best + 1 - after))) best = i;
+          });
+          if (best >= 0) after = best + 1;
+        }
+        inner.insertBefore(it.node, pieces[after] || null);
+        it.node.placed = true;
+        it.node.waiting = false;
+      });
+    };
+    if (research.loaded) settle(); else research.ready.then(settle);
+  }
   function applyPageStyle(layout) {
+
     readerPage.dataset.paper = layout.paper;
     $('reader-page').className = 'reader-page font-' + layout.font + ' width-' + layout.width + ' title-' + layout.title;
   }
@@ -2368,7 +2419,13 @@
       if (cover) { cover.classList.add('reader-cover'); article.appendChild(cover); }
       var parts = pageBlocks(q);
       if (!parts.some(function (b) { return b.type === 'research'; })) forgetResearch();
-      parts.forEach(function (b) { article.appendChild(pagePart(q, b)); });
+      var inside = [];
+      parts.forEach(function (b) {
+        var node = pagePart(q, b);
+        article.appendChild(node);
+        if (b.in) inside.push({ block: b, node: node });
+      });
+      settleParts(inside);
     }
 
     renderReaderRest(q, owner, mineToEdit);
@@ -2463,17 +2520,28 @@
   var layoutEdit = null; // { id, draft, dirty, saving, asking, error, uploading, added: [pictures uploaded this time] }
   var PART_NAMES = { about: 'Description', research: 'Your research', heading: 'Heading', text: 'Text', quote: 'Quote', line: 'Line', picture: 'Picture' };
   var MAX_LENGTH = { heading: 150, text: 8000, quote: 600, caption: 200 };
+  // The page is edited as it looks: every part shows the way readers see it, with the whole research in place.
+  // Clicking a part opens it for changes; dragging its handle (or the arrows) moves it, also into the research.
   function startLayout(q) {
     if (layoutEdit) return;
     if (speakingId) stopSpeaking();
     var draft = JSON.parse(JSON.stringify(q.layout));
     draft.blocks = JSON.parse(JSON.stringify(pageBlocks(q)));
-    layoutEdit = { id: q.id, draft: draft, dirty: false, saving: false, asking: false, error: '', uploading: 0, added: [] };
+    layoutEdit = { id: q.id, draft: draft, dirty: false, saving: false, asking: false, error: '', uploading: 0, added: [], selected: null, styleOpen: false };
     $('reader-article').dataset.key = '';
     $('reader-rest').hidden = true;
+    $('reader-body').inert = true; // the author's name would leave the page
+    readerPage.classList.add('editing');
     renderLayoutBar();
+    renderLayoutTools();
     renderLayoutParts();
     readerPage.scrollTop = 0;
+  }
+  function endLayoutEdit() {
+    layoutEdit = null;
+    $('reader-body').inert = false;
+    $('layout-tools').hidden = true;
+    readerPage.classList.remove('editing');
   }
   function layoutChanged() {
     layoutEdit.dirty = true;
@@ -2486,7 +2554,7 @@
   }
   function dropLayoutEdit() {
     var added = layoutEdit.added;
-    layoutEdit = null;
+    endLayoutEdit();
     removePictures(added);
   }
   function cancelLayout() {
@@ -2539,144 +2607,355 @@
     });
     return row;
   }
-  // `focus`: the number of the part to put the cursor in.
-  function renderLayoutParts(focus) {
+  function renderLayoutParts() {
+    var q = findProject(layoutEdit.id);
+    var box = $('reader-article');
+    box.textContent = '';
+    applyPageStyle(layoutEdit.draft);
+    var cover = projectImage(q);
+    if (cover) { cover.classList.add('reader-cover'); box.appendChild(cover); }
+    var inside = [];
+    layoutEdit.draft.blocks.forEach(function (b) {
+      var part = makePart(b);
+      box.appendChild(part);
+      if (b.in) inside.push({ block: b, node: part });
+    });
+    settleParts(inside);
+  }
+  // The bar at the bottom: add things, and change the page's style.
+  function renderLayoutTools() {
     var q = findProject(layoutEdit.id);
     var draft = layoutEdit.draft;
-    var box = $('reader-article');
-    var keepScroll = readerPage.scrollTop;
+    var box = $('layout-tools');
+    box.hidden = false;
     box.textContent = '';
-    applyPageStyle(draft);
-    var styles = make('div', 'layout-styles');
-    [['Letters', 'font', PAGE_FONTS], ['Page width', 'width', PAGE_WIDTHS], ['Title', 'title', PAGE_TITLES], ['Page color', 'paper', PAGE_PAPERS]].forEach(function (s) {
-      styles.appendChild(choiceRow(s[0], s[2], draft[s[1]], function (v) { draft[s[1]] = v; applyPageStyle(draft); }));
-    });
-    box.appendChild(styles);
-    draft.blocks.forEach(function (b, i) {
-      box.appendChild(addPartRow(q, i, false));
-      box.appendChild(partEditor(q, b, i));
-    });
-    box.appendChild(addPartRow(q, draft.blocks.length, true));
-    readerPage.scrollTop = keepScroll;
-    if (focus != null) {
-      var target = box.querySelectorAll('.layout-part')[focus];
-      if (target) {
-        target.scrollIntoView({ block: 'nearest' });
-        var input = target.querySelector('textarea, input') || target.querySelector('button');
-        if (input) input.focus({ preventScroll: true });
-      }
-    }
-  }
-  function partEditor(q, b, i) {
-    var blocks = layoutEdit.draft.blocks;
-    var part = make('section', 'layout-part');
-    part.setAttribute('aria-label', PART_NAMES[b.type]);
-    var head = make('div', 'layout-part-head');
-    head.appendChild(make('span', 'layout-label', PART_NAMES[b.type]));
-    var tool = function (text, label, off, run) {
-      var t = make('button', 'layout-tool', text);
-      t.type = 'button';
-      t.disabled = off;
-      t.title = label;
-      t.setAttribute('aria-label', label + ': ' + PART_NAMES[b.type]);
-      t.addEventListener('click', run);
-      head.appendChild(t);
-    };
-    var move = function (by) { blocks.splice(i, 1); blocks.splice(i + by, 0, b); layoutChanged(); renderLayoutParts(i + by); };
-    tool('↑', 'Move up', i === 0, function () { move(-1); });
-    tool('↓', 'Move down', i === blocks.length - 1, function () { move(1); });
-    tool('×', 'Take off the page', false, function () {
-      blocks.splice(i, 1);
-      layoutChanged();
-      renderLayoutParts(Math.min(i, blocks.length - 1));
-    });
-    part.appendChild(head);
-
-    if (b.type === 'about') {
-      part.appendChild(pagePart(q, b));
-      part.appendChild(make('p', 'layout-hint', 'To change these words, use Edit on the research card.'));
-    } else if (b.type === 'research') {
-      part.appendChild(make('p', 'layout-hint', (q.pdf ? 'Your PDF' : 'Your research from ' + hostOf(cleanLink(q.link))) + ' shows here on the page.'));
-    } else if (b.type === 'line') {
-      part.appendChild(make('hr'));
-    } else if (b.type === 'picture') {
-      var pic = pagePicture({ src: b.src, size: b.size, side: b.side, caption: '' });
-      part.appendChild(pic);
-      var look = function () { pic.className = 'art-pic size-' + b.size + ' side-' + b.side; };
-      part.appendChild(choiceRow('Size', PIC_SIZES, b.size, function (v) { b.size = v; look(); }));
-      part.appendChild(choiceRow('Place', PIC_SIDES, b.side, function (v) { b.side = v; look(); }));
-      var caption = make('input', 'layout-input');
-      caption.type = 'text';
-      caption.maxLength = MAX_LENGTH.caption;
-      caption.placeholder = 'Caption: what does it show?';
-      caption.setAttribute('aria-label', 'Picture caption');
-      caption.value = b.caption;
-      caption.addEventListener('input', function () { b.caption = caption.value; layoutChanged(); });
-      part.appendChild(caption);
-    } else {
-      var input = make('textarea', 'layout-input is-' + b.type);
-      input.rows = 1;
-      input.maxLength = MAX_LENGTH[b.type];
-      input.placeholder = b.type === 'heading' ? 'Type a heading' : b.type === 'quote' ? 'Type a quote' : 'Type here. Leave an empty line between paragraphs. Start lines with - to make a list.';
-      input.setAttribute('aria-label', PART_NAMES[b.type]);
-      input.value = b.text;
-      var grow = function () { input.style.height = 'auto'; input.style.height = input.scrollHeight + 2 + 'px'; };
-      input.addEventListener('input', function () {
-        if (b.type === 'heading') input.value = input.value.replace(/\n/g, ' ');
-        b.text = input.value;
-        grow();
-        layoutChanged();
+    if (layoutEdit.styleOpen) {
+      var styles = make('div', 'layout-styles');
+      [['Letters', 'font', PAGE_FONTS], ['Page width', 'width', PAGE_WIDTHS], ['Title', 'title', PAGE_TITLES], ['Page color', 'paper', PAGE_PAPERS]].forEach(function (s) {
+        styles.appendChild(choiceRow(s[0], s[2], draft[s[1]], function (v) { draft[s[1]] = v; applyPageStyle(draft); }));
       });
-      part.appendChild(input);
-      setTimeout(grow, 0);
+      box.appendChild(styles);
     }
+    var row = make('div', 'layout-row');
+    var types = ['text', 'heading', 'picture', 'quote', 'line'];
+    ['about', 'research'].forEach(function (t) {
+      var there = draft.blocks.some(function (b) { return b.type === t; });
+      if (!there && (t === 'about' ? q.description.trim() : hasResearch(q))) types.push(t);
+    });
+    types.forEach(function (t) {
+      var b = make('button', 'mini-btn', '+ ' + PART_NAMES[t]);
+      b.type = 'button';
+      b.addEventListener('click', function () {
+        if (draft.blocks.length >= MAX_PARTS) { showToast('A page can have up to ' + MAX_PARTS + ' parts.'); return; }
+        var spot = t === 'research' ? { parent: $('reader-article'), before: null } : spotToAdd();
+        if (t === 'picture') choosePictures(spot);
+        else addParts(spot, [/^(text|heading|quote)$/.test(t) ? { type: t, text: '' } : { type: t }]);
+      });
+      row.appendChild(b);
+    });
+    var style = make('button', 'mini-btn layout-style-btn' + (layoutEdit.styleOpen ? ' on' : ''), 'Page style');
+    style.type = 'button';
+    style.setAttribute('aria-expanded', layoutEdit.styleOpen ? 'true' : 'false');
+    style.addEventListener('click', function () {
+      layoutEdit.styleOpen = !layoutEdit.styleOpen;
+      renderLayoutTools();
+      box.querySelector('.layout-style-btn').focus();
+    });
+    row.appendChild(style);
+    box.appendChild(row);
+    box.appendChild(make('p', 'layout-tip', 'Click a part to change it. Drag ⠿ to move it anywhere, even into the middle of your research.'));
+  }
+
+  // ---- One part of the page while it's being edited ----
+  function makePart(b) {
+    var part = make('section', 'layout-part');
+    part.block = b;
+    part.setAttribute('aria-label', PART_NAMES[b.type]);
+    part.appendChild(make('div', 'layout-ctl'));
+    var body = make('div', 'layout-body');
+    if (b.type === 'research') body.appendChild(researchHolder(findProject(layoutEdit.id)));
+    part.appendChild(body);
+    drawPart(part);
     return part;
   }
-  // "+" between parts, opened up at the end of the page.
-  function addPartRow(q, at, open) {
-    var row = make('div', 'layout-add');
-    var fill = function () {
-      row.textContent = '';
-      row.classList.add('open');
-      var types = ['text', 'heading', 'picture', 'quote', 'line'];
-      ['about', 'research'].forEach(function (t) {
-        var there = layoutEdit.draft.blocks.some(function (b) { return b.type === t; });
-        if (!there && (t === 'about' ? q.description.trim() : hasResearch(q))) types.push(t);
-      });
-      types.forEach(function (t) {
-        var b = make('button', 'mini-btn', '+ ' + PART_NAMES[t]);
-        b.type = 'button';
-        b.addEventListener('click', function () {
-          if (layoutEdit.draft.blocks.length >= MAX_PARTS) { showToast('A page can have up to ' + MAX_PARTS + ' parts.'); return; }
-          if (t === 'picture') choosePictures(at); else addParts(at, [/^(text|heading|quote)$/.test(t) ? { type: t, text: '' } : { type: t }]);
-        });
-        row.appendChild(b);
-      });
-    };
-    if (open) { fill(); return row; }
-    var plus = make('button', 'layout-plus', '+');
-    plus.type = 'button';
-    plus.title = 'Add something here';
-    plus.setAttribute('aria-label', 'Add something here');
-    plus.addEventListener('click', function () { fill(); row.querySelector('button').focus(); });
-    row.appendChild(plus);
-    return row;
+  function shapePart(part) {
+    var b = part.block;
+    part.className = 'layout-part is-' + b.type + (part === layoutEdit.selected ? ' selected' : '') +
+      (b.type === 'picture' ? ' art-pic size-' + b.size + ' side-' + b.side : '');
   }
-  function addParts(at, parts) {
-    var blocks = layoutEdit.draft.blocks;
-    Array.prototype.splice.apply(blocks, [Math.min(at, blocks.length), 0].concat(parts));
+  function drawPart(part) {
+    var b = part.block;
+    var open = part === layoutEdit.selected;
+    shapePart(part);
+    // Its handle, and when it's open the buttons for it.
+    var ctl = part.firstChild;
+    ctl.textContent = '';
+    ctl.style.transform = '';
+    var tools = make('div', 'layout-part-head');
+    tools.appendChild(dragHandle(part, open));
+    if (open) {
+      tools.appendChild(make('span', 'layout-label', PART_NAMES[b.type]));
+      [['↑', 'Move up', -1], ['↓', 'Move down', 1]].forEach(function (m) {
+        tools.appendChild(partTool(m[0], m[1], b, function () { stepPart(part, m[2]); }));
+      });
+      tools.appendChild(partTool('×', 'Take off the page', b, function (e) {
+        e.stopPropagation(); // it's gone, so there's nothing to select
+        layoutEdit.selected = null;
+        // Anything placed inside the research stays on the page, after it.
+        if (b.type === 'research') placedInside().forEach(function (n) { delete n.block.in; $('reader-article').insertBefore(n, part.nextSibling); });
+        part.remove();
+        syncLayout();
+        renderLayoutTools();
+      }));
+    }
+    ctl.appendChild(tools);
+    if (open && b.type === 'picture') {
+      ctl.appendChild(choiceRow('Size', PIC_SIZES, b.size, function (v) { b.size = v; shapePart(part); keepInView(ctl); }));
+      ctl.appendChild(choiceRow('Place', PIC_SIDES, b.side, function (v) { b.side = v; shapePart(part); keepInView(ctl); }));
+    }
+    if (open && (b.type === 'about' || b.type === 'research')) {
+      ctl.appendChild(make('p', 'layout-hint', b.type === 'about' ? 'To change these words, use Edit on the research card.'
+        : 'Move other parts into it by dragging them. To change its own words, change the original.'));
+    }
+    var body = part.lastChild;
+    if (b.type === 'research') { /* kept as it is, so it isn't loaded again */ }
+    else if (b.type === 'picture') {
+      if (!body.firstChild) { var img = make('img'); img.src = b.src; img.alt = ''; img.draggable = false; body.appendChild(img); }
+      while (body.childNodes.length > 1) body.lastChild.remove();
+      if (open) body.appendChild(partInput(b, 'caption', 'Caption: what does it show?'));
+      else if (b.caption) body.appendChild(make('figcaption', null, b.caption));
+    } else {
+      body.textContent = '';
+      if (open && 'text' in b) {
+        body.appendChild(partInput(b, 'text', b.type === 'heading' ? 'Type a heading' : b.type === 'quote' ? 'Type a quote'
+          : 'Type here. Leave an empty line between paragraphs. Start lines with - to make a list.'));
+      } else if ('text' in b && !b.text.trim()) {
+        body.appendChild(make('p', 'layout-empty', 'Empty ' + PART_NAMES[b.type].toLowerCase() + '. Click to write.'));
+      } else body.appendChild(pagePart(findProject(layoutEdit.id), b));
+    }
+    if (open) keepInView(ctl);
+  }
+  function partTool(text, label, b, run) {
+    var t = make('button', 'layout-tool', text);
+    t.type = 'button';
+    t.title = label;
+    t.setAttribute('aria-label', label + ': ' + PART_NAMES[b.type]);
+    t.addEventListener('click', run);
+    return t;
+  }
+  function partInput(b, field, hint) {
+    var input = make('textarea', 'layout-input is-' + (field === 'caption' ? field : b.type));
+    input.rows = 1;
+    input.maxLength = MAX_LENGTH[field === 'caption' ? field : b.type];
+    input.placeholder = hint;
+    input.setAttribute('aria-label', field === 'caption' ? 'Picture caption' : PART_NAMES[b.type]);
+    input.value = b[field];
+    var grow = function () { input.style.height = 'auto'; input.style.height = input.scrollHeight + 2 + 'px'; };
+    input.addEventListener('input', function () {
+      if (field === 'caption' || b.type === 'heading') input.value = input.value.replace(/\n/g, ' ');
+      b[field] = input.value;
+      grow();
+      layoutChanged();
+    });
+    setTimeout(grow, 0);
+    return input;
+  }
+  // A picture on the side is narrow: slide its buttons so they don't stick out of the page.
+  function keepInView(ctl) {
+    ctl.style.transform = '';
+    var page = readerPage.getBoundingClientRect();
+    var at = ctl.getBoundingClientRect();
+    var over = at.right - (page.left + readerPage.clientWidth - 8);
+    if (over > 0) ctl.style.transform = 'translateX(' + -Math.min(over, at.left - page.left - 8) + 'px)';
+  }
+  function selectPart(part, write) {
+    var was = layoutEdit.selected;
+    if (was === part) return;
+    layoutEdit.selected = part;
+    if (was && was.isConnected) drawPart(was);
+    if (!part) return;
+    drawPart(part);
+    var input = write && part.querySelector('textarea');
+    if (input) input.focus({ preventScroll: true });
+  }
+  $('reader-article').addEventListener('click', function (e) {
+    if (!layoutEdit) return;
+    var part = e.target.closest('.layout-part');
+    if (part && part.dragged) return; // that was a drag, not a click
+    if (part && part.block.type === 'research' && !e.target.closest('.layout-ctl')) part = null;
+    selectPart(part, true);
+  });
+
+  // ---- Moving parts ----
+  // Every place a part can go: before each part, at the end, and between the pieces of the research.
+  function layoutSpots(part) {
+    var box = $('reader-article');
+    var inner = researchPieces();
+    var spots = [];
+    var end = 0;
+    Array.prototype.forEach.call(box.querySelectorAll(':scope > .layout-part'), function (top) {
+      if (top === part) return;
+      var at = top.getBoundingClientRect();
+      spots.push({ parent: box, before: top, y: at.top - 6 });
+      end = at.bottom;
+      if (top.block.type !== 'research' || !inner || (part && part.block.type === 'research')) return;
+      Array.prototype.filter.call(inner.children, function (x) { return x !== part; }).forEach(function (piece, i) {
+        if (i) spots.push({ parent: inner, before: piece, y: piece.getBoundingClientRect().top - 6 });
+      });
+    });
+    spots.push({ parent: box, before: null, y: end + 6 });
+    return spots;
+  }
+  function nearestSpot(spots, y) {
+    return spots.reduce(function (best, s) { return Math.abs(s.y - y) < Math.abs(best.y - y) ? s : best; });
+  }
+  function movePart(part, spot) {
+    spot.parent.insertBefore(part, spot.before);
+    part.waiting = false;
+    syncLayout();
+  }
+  function stepPart(part, by) {
+    var spots = layoutSpots(part);
+    var now = spots.filter(function (s) { return s.before && s.before.compareDocumentPosition(part) & Node.DOCUMENT_POSITION_FOLLOWING; }).length;
+    var spot = spots[now + by];
+    if (!spot) return;
+    movePart(part, spot);
+    part.scrollIntoView({ block: 'nearest' });
+    keepInView(part.firstChild);
+    var again = part.querySelectorAll('.layout-tool')[by < 0 ? 0 : 1];
+    if (again) again.focus({ preventScroll: true });
+  }
+  // The order on the page is the truth: write it down after every change.
+  function syncLayout() {
+    var inner = researchPieces();
+    var blocks = [];
+    Array.prototype.forEach.call($('reader-article').querySelectorAll(':scope > .layout-part'), function (part) {
+      var b = part.block;
+      if (!part.waiting) delete b.in;
+      blocks.push(b);
+      if (b.type !== 'research' || !inner) return;
+      var before = 0;
+      var last = null;
+      Array.prototype.forEach.call(inner.children, function (piece) {
+        if (!piece.block) { before++; last = piece; return; }
+        piece.block.in = { after: before, words: last ? pieceWords(inner, last) : '' };
+        blocks.push(piece.block);
+      });
+    });
+    layoutEdit.draft.blocks = blocks;
     layoutChanged();
-    renderLayoutParts(Math.min(at, blocks.length - 1));
   }
-  function choosePictures(at) {
+  function placedInside() {
+    var inner = researchPieces();
+    return inner ? Array.prototype.filter.call(inner.children, function (x) { return !!x.block; }).reverse() : [];
+  }
+  function dragHandle(part, open) {
+    var name = PART_NAMES[part.block.type];
+    var h = make('button', 'layout-handle', open ? '⠿ Drag' : '⠿');
+    h.type = 'button';
+    h.title = 'Drag to move. Click to change.';
+    h.setAttribute('aria-label', name + ': change or move');
+    h.addEventListener('pointerdown', function (e) {
+      if (e.button) return;
+      var startX = e.clientX, startY = e.clientY, x = startX, y = startY;
+      var going = false, spot = null, frame = 0, line = null, tag = null;
+      function aim() {
+        spot = nearestSpot(layoutSpots(part), y);
+        var room = spot.parent.getBoundingClientRect();
+        line.style.left = room.left + 'px';
+        line.style.width = room.width + 'px';
+        line.style.top = spot.y + 'px';
+        tag.style.left = x + 14 + 'px';
+        tag.style.top = y + 10 + 'px';
+      }
+      // Near the top or bottom, the page scrolls by itself.
+      function follow() {
+        var page = readerPage.getBoundingClientRect();
+        var high = page.top + 110, low = page.bottom - 150;
+        var by = y < high ? (y - high) / 5 : y > low ? (y - low) / 5 : 0;
+        if (by) readerPage.scrollTop += Math.max(-24, Math.min(24, by));
+        aim();
+        frame = requestAnimationFrame(follow);
+      }
+      function move(ev) {
+        if (ev.pointerId !== e.pointerId) return;
+        x = ev.clientX;
+        y = ev.clientY;
+        if (!going) {
+          if (Math.abs(x - startX) + Math.abs(y - startY) < 5) return;
+          going = true;
+          part.classList.add('dragging');
+          line = make('div', 'layout-drop');
+          tag = make('div', 'layout-drag-tag', name);
+          readerDialog.appendChild(line);
+          readerDialog.appendChild(tag);
+          frame = requestAnimationFrame(follow);
+        }
+        aim();
+      }
+      function stop(drop) {
+        document.removeEventListener('pointermove', move);
+        document.removeEventListener('pointerup', up);
+        document.removeEventListener('pointercancel', cancel);
+        document.removeEventListener('keydown', key, true);
+        cancelAnimationFrame(frame);
+        if (!going) return;
+        line.remove();
+        tag.remove();
+        part.classList.remove('dragging');
+        // The click that follows a drag isn't a click on the part.
+        part.dragged = true;
+        setTimeout(function () { part.dragged = false; }, 50);
+        if (!drop || !layoutEdit || !part.isConnected) return;
+        movePart(part, spot);
+        if (part === layoutEdit.selected) keepInView(part.firstChild);
+        part.classList.add('landed');
+        setTimeout(function () { part.classList.remove('landed'); }, 900);
+      }
+      function up(ev) { if (ev.pointerId === e.pointerId) stop(true); }
+      function cancel(ev) { if (ev.pointerId === e.pointerId) stop(false); }
+      function key(ev) { if (ev.key === 'Escape' && going) { ev.stopPropagation(); stop(false); } }
+      document.addEventListener('pointermove', move);
+      document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', cancel);
+      document.addEventListener('keydown', key, true);
+    });
+    return h;
+  }
+
+  // ---- Adding parts ----
+  // New parts go right after the one that's open, or else near the middle of what's on screen.
+  function spotToAdd() {
+    var open = layoutEdit.selected;
+    var page = readerPage.getBoundingClientRect();
+    if (open && open.isConnected && open.block.type !== 'research') {
+      var at = open.getBoundingClientRect();
+      if (at.bottom > page.top && at.top < page.bottom) return { parent: open.parentNode, before: open.nextElementSibling };
+    }
+    return nearestSpot(layoutSpots(null), page.top + page.height * 0.45);
+  }
+  function addParts(spot, blocks) {
+    // The place may have changed while a picture was uploading.
+    if (!spot.parent.isConnected || (spot.before && spot.before.parentNode !== spot.parent)) spot = spotToAdd();
+    var parts = blocks.map(function (b) {
+      var part = makePart(b);
+      spot.parent.insertBefore(part, spot.before);
+      return part;
+    });
+    syncLayout();
+    if (/^(about|research)$/.test(blocks[0].type)) renderLayoutTools();
+    selectPart(parts[0], true);
+    parts[0].scrollIntoView({ block: 'nearest' });
+  }
+  function choosePictures(spot) {
     var input = make('input');
     input.type = 'file';
     input.accept = 'image/*';
     input.multiple = true;
-    input.addEventListener('change', function () { addPictures(at, Array.prototype.slice.call(input.files)); });
+    input.addEventListener('change', function () { addPictures(spot, Array.prototype.slice.call(input.files)); });
     input.click();
   }
-  function addPictures(at, files) {
+  function addPictures(spot, files) {
     var edit = layoutEdit;
     if (!edit || !files.length) return;
     files = files.slice(0, Math.max(0, MAX_PARTS - edit.draft.blocks.length));
@@ -2698,7 +2977,7 @@
       if (layoutEdit !== edit) return;
       edit.uploading--;
       parts = parts.filter(Boolean);
-      if (parts.length) addParts(at, parts);
+      if (parts.length) addParts(spot, parts);
       edit.error = problem;
       renderLayoutBar();
     });
@@ -2751,7 +3030,7 @@
       // Pictures that were taken off the page aren't needed anymore.
       var used = layoutPictures(layout);
       var unused = layoutPictures(q.layout).concat(edit.added).filter(function (src) { return used.indexOf(src) < 0; });
-      layoutEdit = null;
+      endLayoutEdit();
       q.layout = layout;
       removePictures(unused);
       renderReader();
@@ -5169,9 +5448,10 @@
       (q.status ? ' · ' + (q.status === 'finished' ? 'Finished' : 'In progress') : '') +
       (q.tags.length ? ' · ' + q.tags.join(', ') : '')));
     // The page as it's laid out. A linked document's words are included when it's open in the reader.
+    var copy = readerId === q.id && shownResearch && shownResearch.copy();
     pageBlocks(q).forEach(function (b) {
+      if (b.in && copy) return; // already in the document
       if (b.type !== 'research') { sheet.appendChild(pagePart(q, b)); return; }
-      var copy = readerId === q.id && shownResearch && shownResearch.copy();
       if (copy) sheet.appendChild(copy);
     });
     Array.prototype.forEach.call(sheet.querySelectorAll('img'), function (img) { img.loading = 'eager'; });

@@ -281,7 +281,7 @@ window.ResearchContent = (function () {
   }
   // The words of a page with a break after each heading, paragraph and so on, for reading aloud.
   function readable(node) {
-    return Array.prototype.map.call(node.querySelectorAll('h3, h4, h5, h6, p, li, td, th'), function (el) {
+    return Array.prototype.map.call(node.querySelectorAll('h3, h4, h5, h6, p, li, td, th, .art-quote, figcaption'), function (el) {
       return el.querySelector('p, li') ? '' : el.textContent.trim();
     }).filter(Boolean).join('\n');
   }
@@ -368,7 +368,7 @@ window.ResearchContent = (function () {
         var root = node.closest(opts.scroller || '.reader-dialog');
         watcher = new IntersectionObserver(function (list) {
           list.forEach(function (e) {
-            var p = pages[Array.prototype.indexOf.call(node.children, e.target)];
+            var p = pages.filter(function (x) { return x.holder === e.target; })[0];
             if (!p) return;
             if (e.isIntersecting) draw(p); else clear(p);
           });

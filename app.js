@@ -2129,10 +2129,10 @@
       var pieces = speechPieces(text);
       if (last && !pieces.length) pieces = [' '];
       pieces.forEach(function (piece, i) {
-        var u = new SpeechSynthesisUtterance(piece);
+        var u = useVoice(new SpeechSynthesisUtterance(piece));
         u.rate = 0.95;
         if (last && i === pieces.length - 1) {
-          u.onend = function () { if (token === speakToken) { speakingId = null; renderReader(); } };
+          u.onend = u.onerror = function () { if (token === speakToken) { speakingId = null; renderReader(); } };
         }
         window.speechSynthesis.speak(u);
       });
@@ -6058,6 +6058,131 @@
   savedBtn.addEventListener('click', openSaved);
   $('saved-close').addEventListener('click', closeSaved);
   savedDialog.addEventListener('click', function (e) { if (e.target === savedDialog) closeSaved(); });
+  // ---- Settings pop-up: the voice for Read aloud. Voices come from the person's own device and browser, so the
+  // list and the choice belong to this device. ----
+  var settingsDialog = $('settings-dialog');
+  var otherVoices = false; // also list voices in other languages
+  function voiceId(v) { return v.voiceURI + '|' + v.lang; }
+  function voiceKey() { return 'ds-voice-' + (me ? me.id : ''); }
+  function savedVoice() { try { return (me && localStorage.getItem(voiceKey())) || ''; } catch (e) { return ''; } }
+  function chosenVoice() {
+    var id = savedVoice();
+    return (id && window.speechSynthesis.getVoices().filter(function (v) { return voiceId(v) === id; })[0]) || null;
+  }
+  function useVoice(u) {
+    var v = chosenVoice();
+    if (v) { u.voice = v; u.lang = v.lang; }
+    return u;
+  }
+  function langParts(v) { return String(v.lang || '').replace(/_/g, '-').split('-'); }
+  // "Microsoft Zira - English (United States)" is shown as "Zira", with "United States" beside it.
+  function voiceName(v) {
+    var name = v.name.replace(/^Microsoft\s+/, '').replace(/\s+-\s+.*$/, '').replace(/\s*\(Natural\)/i, '').replace(/\s+Online\b/i, '').replace(/Multilingual$/, '');
+    return name.replace(/\s*\([^()]*\([^()]*\)\)\s*$/, '').trim() || v.name;
+  }
+  function voicePlace(v, withLanguage) {
+    var parts = langParts(v);
+    var region = parts.slice(1).filter(function (x) { return /^([a-z]{2}|\d{3})$/i.test(x); })[0];
+    var words = [];
+    try {
+      if (withLanguage) words.push(new Intl.DisplayNames(['en'], { type: 'language' }).of(parts[0]));
+      if (region) words.push(new Intl.DisplayNames(['en'], { type: 'region' }).of(region.toUpperCase()));
+    } catch (e) { words = [v.lang]; }
+    return words.join(', ');
+  }
+  function playSample(name) {
+    window.speechSynthesis.cancel();
+    var u = useVoice(new SpeechSynthesisUtterance(name ? 'Hi, I’m ' + name + '. I can read research to you.' : 'Hi! I can read research to you.'));
+    u.rate = 0.95;
+    window.speechSynthesis.speak(u);
+  }
+  function renderVoices() {
+    var box = $('voice-list');
+    var more = $('voice-more');
+    var top = box.scrollTop;
+    box.textContent = '';
+    more.hidden = true;
+    var voices = canSpeak ? window.speechSynthesis.getVoices() : [];
+    $('voice-note').textContent = !canSpeak ? 'This browser can’t read aloud. Try Chrome, Edge or Safari.'
+      : voices.length ? 'Pick a voice to hear it. The voices come from your device, so another phone or computer may have different ones.'
+      : 'This device doesn’t offer different voices, so Read aloud uses its normal one.';
+    if (!voices.length) return;
+    var saved = savedVoice();
+    var now = chosenVoice();
+    var mine = String(navigator.language || 'en').toLowerCase();
+    var english = function (v) { return langParts(v)[0].toLowerCase() === 'en'; };
+    var rank = function (v) { return langParts(v).join('-').toLowerCase() === mine ? 0 : 1; };
+    var sorted = voices.slice().sort(function (a, b) { return rank(a) - rank(b) || voicePlace(a, true).localeCompare(voicePlace(b, true)) || voiceName(a).localeCompare(voiceName(b)); });
+    var main = sorted.filter(english);
+    if (!main.length) main = sorted; // no English voices here: list them all
+    var others = sorted.filter(function (v) { return main.indexOf(v) < 0; });
+    var used = {};
+    var row = function (id, name, place, on) {
+      // Some phones give several voices the same name: number them.
+      var full = name + '|' + place;
+      used[full] = (used[full] || 0) + 1;
+      if (used[full] > 1) name += ' ' + used[full];
+      var label = make('label', 'voice-row');
+      var input = make('input');
+      input.type = 'radio';
+      input.name = 'voice';
+      input.checked = on;
+      // Also runs when the voice that's already picked is clicked, to hear it again.
+      input.addEventListener('click', function () {
+        try { if (id) localStorage.setItem(voiceKey(), id); else localStorage.removeItem(voiceKey()); } catch (e) {}
+        playSample(id ? name : '');
+      });
+      label.appendChild(input);
+      var words = make('span', 'voice-words');
+      words.appendChild(make('span', 'voice-name', name));
+      if (place) words.appendChild(make('span', 'voice-place', place));
+      label.appendChild(words);
+      box.appendChild(label);
+    };
+    row('', 'Automatic', 'Your device’s normal voice', !now);
+    var add = function (v, withLanguage) {
+      row(voiceId(v), voiceName(v), voicePlace(v, withLanguage) + (v.localService ? '' : ' · needs internet'), !!now && voiceId(v) === saved);
+    };
+    var showOthers = otherVoices || others.indexOf(now) >= 0;
+    main.forEach(function (v) { add(v, !english(v)); });
+    if (showOthers) others.forEach(function (v) { add(v, true); });
+    else if (others.length) {
+      more.hidden = false;
+      more.textContent = 'Show voices in other languages (' + others.length + ')';
+    }
+    box.scrollTop = top;
+  }
+  function openSettings() {
+    closeAccountMenu();
+    otherVoices = false;
+    settingsDialog.hidden = false;
+    renderVoices();
+    var on = $('voice-list').querySelector('input:checked');
+    if (on) on.closest('.voice-row').scrollIntoView({ block: 'nearest' });
+    $('settings-close').focus();
+  }
+  function closeSettings() {
+    if (settingsDialog.hidden) return;
+    settingsDialog.hidden = true;
+    if (canSpeak) window.speechSynthesis.cancel(); // stop a sample
+    accountBtn.focus();
+  }
+  $('settings-btn').addEventListener('click', openSettings);
+  $('settings-close').addEventListener('click', closeSettings);
+  settingsDialog.addEventListener('click', function (e) { if (e.target === settingsDialog) closeSettings(); });
+  $('voice-more').addEventListener('click', function () {
+    var count = $('voice-list').children.length;
+    otherVoices = true;
+    renderVoices();
+    var next = $('voice-list').children[count];
+    if (next) { next.scrollIntoView({ block: 'nearest' }); next.querySelector('input').focus({ preventScroll: true }); }
+  });
+  // Browsers hand over their voices a moment after the page opens.
+  if (canSpeak) {
+    window.speechSynthesis.getVoices();
+    if (window.speechSynthesis.addEventListener) window.speechSynthesis.addEventListener('voiceschanged', function () { if (!settingsDialog.hidden) renderVoices(); });
+  }
+
   // Likes and comments can change from a portfolio or from Recent research: redraw whichever is showing.
   function rerenderResearch() {
     if (!profileView.hidden && current()) renderProjects();
@@ -8159,6 +8284,7 @@
       savedBtn.textContent = 'Saved research' + (state.bookmarks.length ? ' (' + savedItems().length + ')' : '');
     } else {
       closeAccountMenu();
+      closeSettings();
       savedDialog.hidden = true;
       adminDialog.hidden = true;
       reportDialog.hidden = true;
@@ -8188,6 +8314,7 @@
     if (!authDialog.hidden) { closeAuth(); return; }
     if (!achievementsDialog.hidden) { closeAchievements(); return; }
     if (!savedDialog.hidden) { closeSaved(); return; }
+    if (!settingsDialog.hidden) { closeSettings(); return; }
     if (!msgDialog.hidden) { closeMessages(); return; }
     if (!reportDialog.hidden) { closeReport(); return; }
     if (!tourDialog.hidden) { closeTour(); return; }

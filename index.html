@@ -65,6 +65,7 @@
         <div class="account-menu" id="account-menu" hidden>
           <span class="account-email" id="account-email"></span>
           <button class="btn btn-ghost" id="saved-btn" type="button" hidden>Saved research</button>
+          <button class="btn btn-ghost" id="settings-btn" type="button">Settings</button>
           <button class="btn btn-ghost" id="admin-btn" type="button" hidden>Owner tools</button>
           <button class="btn btn-ghost" id="signout-btn" type="button">Sign out</button>
         </div>
@@ -577,6 +578,20 @@
     </div>
     <p id="saved-sub">Research you've saved with the Save button. Only you can see this list.</p>
     <ul class="saved-list" id="saved-list"></ul>
+  </div>
+</div>
+
+<!-- Settings pop-up, opened from the account menu -->
+<div class="dialog-backdrop" id="settings-dialog" hidden>
+  <div class="dialog settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="achievements-head">
+      <h2 id="settings-title">Settings</h2>
+      <button class="dialog-close" id="settings-close" type="button" aria-label="Close settings">×</button>
+    </div>
+    <h3 class="settings-head" id="voice-head">Read aloud voice</h3>
+    <p id="voice-note"></p>
+    <div class="voice-list" id="voice-list" role="radiogroup" aria-labelledby="voice-head"></div>
+    <button class="link-btn voice-more" id="voice-more" type="button" hidden></button>
   </div>
 </div>
 

@@ -1795,3 +1795,12 @@ img { max-width: 100%; }
   /* Delete on a research card: quiet until you hover it or click it once */
   .delete-btn { background: transparent; }
   .delete-btn:hover { border-color: var(--accent); }
+
+  /* Small tablets and narrow windows: on a portfolio while signed in, the page links and the round buttons
+     don't fit on one line, so the links go on a second line under the buttons. */
+  @media (min-width: 600.02px) and (max-width: 760px) {
+    .top .wrap:has(#nav-research:not([hidden])):has(#account:not([hidden])) { align-items: flex-start; }
+    .top .wrap:has(#nav-research:not([hidden])):has(#account:not([hidden])) .brand { line-height: 2.5rem; }
+    .top-actions:has(#nav-research:not([hidden])):has(#account:not([hidden])) { flex: 1 1 0; min-width: 0; flex-wrap: wrap; justify-content: flex-end; row-gap: 0.6rem; }
+    .top-actions:has(#nav-research:not([hidden])):has(#account:not([hidden])) .nav { order: 10; flex: 1 0 100%; justify-content: flex-end; }
+  }
